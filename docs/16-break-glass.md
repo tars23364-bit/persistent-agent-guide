@@ -66,8 +66,8 @@ memory store made no vendor call at all. Nobody would have guessed those numbers
 | Sign-in | Yes | A person's hands |
 
 Several harnesses ship importers for another harness's settings, skills, subagents or
-memory (chapter 15). Use one as a first draft and check the result. None of them
-carries what your guards do when they fail.
+memory (chapter 15). Use one as a first draft and check the result. Nothing we read says any
+of them carries what your guards do when they fail.
 
 The lesson of the table: the more of your agent that lives in plain files, a local
 store and OS-scheduled scripts, the less there is to rebuild. Anything you implemented
@@ -226,7 +226,8 @@ one you need three facts about the target, and the third is the one people skip:
 2. **Which payload fields arrive?** A guard that keys on a field the target never
    sends cannot deny anything there.
 3. **What happens when the guard itself crashes, hangs or prints garbage?** For
-   shell-command hooks on five of the eight harnesses read for chapter 15, the
+   shell-command hooks on five of the eight harnesses read for chapter 15 (one of them
+   with a caveat noted there), the
    documented default is that the call proceeds.
    Some offer a per-hook switch to block on failure; a few fail closed by design; some
    do not say.
@@ -341,7 +342,9 @@ proves it.
    wrong sender is treated as data.
 3. **Guards before autonomy.** Pre-action hooks for the things that must not happen,
    failing closed, with a canary at session start (chapter 08 covers hooks; the
-   fail-closed switch and the canary are described here and in chapter 15). Test: the
+   fail-closed switch and the canary are described here and in chapter 15, and where
+   chapter 08 prefers warnings over blocks for unattended runs, treat this chapter as
+   the newer advice for guards). Test: the
    canary, plus one deliberately broken guard.
 4. **Memory: read before write.** Recall first; then a single, verified write path
    (chapter 02). Test: a written fact is recalled by a later session through a

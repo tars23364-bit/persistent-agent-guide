@@ -238,7 +238,8 @@ verdict.
 | OpenClaw | Automations with agent, command and script payloads and condition triggers; the gateway installs as an OS service. The heartbeat is now an ordinary job, off on new installs |
 
 **Still yours on most coding harnesses:** most of it. The built-in schedulers there
-are tied to a running session, a desktop app or a cloud service. The OS scheduler plus
+are tied to a running session, a desktop app, a cloud service or the harness's own
+server. The OS scheduler plus
 scripts (chapter 04) remains the dependable base, and it has a property worth keeping:
 it does not need the harness at all, so it keeps running when the harness is gone.
 (Some built-in schedulers can run a plain script or command with no model turn; they
@@ -379,9 +380,10 @@ can leave alone.
 
 - **Want a personal agent quickly, on a harness that already has the gateway,
   channels and scheduler?** Look at the two always-on projects first, and read their
-  own security pages before anything else. Both say plainly that separate agents on
-  one install are not a security boundary, and one runs host commands without approval
-  and with its sandbox off by default.
+  own security pages before anything else. One says separate
+  agents are not sandboxes. The other says it does not isolate hostile users who
+  share a gateway and that agents can read each other's sessions by default, and it
+  runs host commands without approval, with its sandbox off, unless configured.
 - **Want the smallest thing you fully understand?** A minimal harness plus the
   patterns in this guide. You will build more and own all of it.
 - **Already on a coding harness?** Keep building on the OS: scheduler, queues, plain
