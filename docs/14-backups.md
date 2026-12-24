@@ -1,352 +1,548 @@
 # Backups & Durability
 
-A persistent agent accumulates something no other software on the machine has: months of operator-specific state that exists nowhere else. The code is in git. The model is downloadable. But the memory graph, the tuned configuration, the task history, the accreted decisions — those live on one disk, and that disk will eventually fail. This chapter covers how to back up the irreplaceable state without backing up the regenerable bulk, where to send the copies, and how to verify a backup is actually a backup and not just a hope.
+A persistent agent accumulates something no other software on the machine has: months of operator-specific state that exists nowhere else. The code is in git. The model is downloadable. But the memory graph, the tuned configuration, the task history, the accreted decisions — those live on one disk, and that disk will eventually fail. This chapter covers how to back up the irreplaceable state without the regenerable bulk, where each copy may go, how to know a backup is real, and how to come back from one.
+
+The scripts in this chapter were written for this guide and run only on scratch folders, with stand-ins for the git remote, the cloud commands, the alert sender and the storage watchdog's `ssh`. The mirror was not run over ssh or with GNU `rsync`, and the job file was not loaded. Try them on a scratch folder and a scratch destination first.
 
 ## The Problem
 
 When the primary machine dies, here is what you do and do not lose.
 
-**Not lost** — anything under version control. The agent's source directory (`~/your-agent/`) is a git repo: `CLAUDE.md`, the rules files, hooks, workers, scripts, skills, commands. If you have been pushing to a remote (you should be — see the cold-start git push in [OS Integration](04-os-integration.md)), this survives a dead disk for free.
+**Not lost** — what you committed and pushed. The agent's source directory (`~/your-agent/`) is a git repo: instructions, rules, hooks, workers, scripts, skills. If a scheduled job pushes it to a private remote, the committed part survives a dead disk.
 
-**Lost forever, if you did nothing** — the state directory (`~/.agent/`) and the memory store. This is not in git, by design ([Memory Architecture](02-memory.md) explains why logs and runtime state stay out of version control). It contains:
+**Lost forever, if you did nothing** — the state directory (`~/.agent/`) and the memory store. These stay out of git on purpose (the file layout in [OS Integration](04-os-integration.md) keeps source and state apart), so git does not back them up:
 
-- **The graph memory store** — months of slowly-accreted preferences, decisions, insights, and entity links. This is the single most valuable artifact the agent owns. You cannot rebuild it. It was created one fact at a time over hundreds of sessions.
+- **The graph memory store** — months of slowly-accreted preferences, decisions, insights, and entity links, created one fact at a time over hundreds of sessions. This is the single most valuable artifact the agent owns.
 - **Task files and history** — in-flight work, completed-task context, the commitments the agent is tracking.
 - **Learnings and reflections** — the corrections and patterns the self-improvement system has captured ([Self-Improvement](10-self-improvement.md)).
-- **Tuned file-based state** — handoff conventions, pulse history, toggle defaults.
+- **Raw transcripts** — the record of what was said. The harness may delete it on its own schedule.
 
-The asymmetry is the whole point. Code and checkpoints are *reproducible*: re-clone, re-download, re-train. The memory graph is *not*. A backup strategy that treats both the same wastes time and disk on the reproducible half while putting the irreplaceable half at the same risk as everything else. Back up what you cannot rebuild.
+**Forgotten until the restore** — the wiring: which hooks are registered, which jobs are scheduled, which permissions were granted, which secrets exist. It usually lives outside both directories.
+
+The asymmetry is the whole point. Code and checkpoints are *reproducible*: re-clone, re-download, re-train. The memory graph is *not*. Back up what you cannot rebuild.
 
 ## What to Back Up vs. What to Skip
 
 | State | Back up? | Why |
 |-------|----------|-----|
-| Graph memory store | **Yes — and offsite** | Irreplaceable, accreted over months. The crown jewels. |
+| Graph memory store | **Yes, and offsite, as a snapshot** | Irreplaceable. The crown jewels. |
 | `~/.agent/` state dir (tasks, learnings, handoffs, pulse) | **Yes** | Not in git, not reproducible. |
-| Agent source tree (`~/your-agent/`) minus excludes | **Yes** | In git, but a local snapshot speeds full-machine recovery. |
+| The wiring: harness settings, job definitions, permission list, secret *names* | **Yes** | Without it, restored files do not run. |
+| Raw transcripts | **Yes, append-only** | Cannot be regenerated, and may be pruned at the source. |
+| Agent source tree (`~/your-agent/`) minus excludes | **Yes** | In git, but a mirror also holds uncommitted work and speeds recovery. |
 | Operator-specific working dirs (notes, project docs) | **Yes** | Often not in git; irreplaceable if hand-written. |
-| Model checkpoints / training artifacts | **No — exclude** | Large and reproducible. Stored elsewhere (training host, object storage) or re-trainable. |
-| `node_modules/`, `.venv/`, `venv/`, `__pycache__/` | **No — exclude** | Regenerable from lockfiles. Pure bulk. |
-| `*.pyc`, `.DS_Store`, caches | **No — exclude** | Junk. |
-| Socket files, transient flags (`*.sock`, speaking/suppress flags) | **No — exclude** | Meaningless off the live machine. |
-| Secret files, credential dirs, API tokens | **No — exclude, hard rule** | A backup that contains secrets leaks them to a second host or the cloud. See [Safety](08-safety.md). |
+| Model checkpoints / training artifacts | **No** | Large and reproducible. |
+| `node_modules/`, `.venv/`, `__pycache__/`, caches, `.DS_Store` | **No** | Regenerable, or junk. |
+| Socket files, transient flags | **No** | Meaningless off the live machine. |
+| Secret files, credential dirs, API tokens | **No, hard rule** | A backup that contains secrets leaks them to a second host or the cloud. See [Safety](08-safety.md). |
 
-The two exclusion categories below each have a war story attached. Read them before you tune your own exclude list — both were learned the expensive way.
+### What Wires the Agent Together
+
+An earlier version of this chapter listed source, state and memory, and stopped there. An agent restored from those three starts with no guards and no scheduled jobs, and nothing says so. Four things are missing:
+
+- **The harness's user-level settings:** which hooks exist and in what order.
+- **The scheduler's installed job definitions,** including the ones you switched off.
+- **Permissions granted by the operating system:** file, screen, microphone and automation access, and which program holds each.
+- **The names of the secrets in the keychain.** Names and purpose only, no values.
+
+Export the first two on a schedule into the state directory, where the backup picks them up:
+
+```bash
+#!/bin/bash
+# export-wiring.sh: copy what lives outside the backed-up trees into the state directory
+set -euo pipefail
+OUT="$HOME/.agent/wiring"
+mkdir -p "$OUT/jobs"
+cp "$HOME/.claude/settings.json" "$OUT/harness-settings.json"
+rsync -a --delete \
+    --include='com.your-agent.*.plist' --include='com.your-agent.*.plist.disabled' \
+    --exclude='*' "$HOME/Library/LaunchAgents/" "$OUT/jobs/"
+```
+
+Keep the other two as short lists beside it, and add a line whenever you grant a permission or store a secret. Settings and job files can carry tokens in their environment blocks. Look before the first export, move any token to the secret store, and add the shapes you find to the secret scan described below: its sample patterns would not match a token inside a job file. The nightly mirror has no scan, so a token left in these files is stored unencrypted on the second host.
+
+**How you know it works:** `diff` the export against the installed files. After a restore, the same comparison tells you what is not wired yet.
+
+**State of the evidence.** The source system has only parts of this: some job definitions kept in the repository, a register of its jobs, one hand-made copy of the hook settings. Its backup jobs, as I read them, do not list the settings file or the scheduler's folder. Treat the script as the fix for that gap, not as something seen in use.
 
 ### Large regenerable files: a correctness *and* a hardware lesson
 
-The first backup run on the reference system OOM-crashed. The cause was not obvious. macOS ships `openrsync`, not GNU `rsync`, and `openrsync` builds the **entire file list in memory before transferring a single byte**. Point it at a tree containing tens of GB of model checkpoints on a RAM-constrained machine and the file-list allocation alone is enough for the kernel's memory pressure killer (jetsam) to take the process out. The backup never even started copying.
+The first backup run on the reference system OOM-crashed. macOS ships `openrsync`, not GNU `rsync`, and `openrsync` builds the **entire file list in memory before transferring a single byte**. Point it at a tree with tens of GB of model checkpoints on a RAM-constrained machine and that can be enough for the kernel to kill the process. The backup died before it copied anything.
 
-The fix was the same as the correct design choice: **exclude the large, regenerable directory.** Those checkpoints were reproducible — they also existed on the training host and could be re-trained. Excluding that one directory dropped the backup from ~65 GB to ~7 GB and took the run time from "crashes" to about five minutes.
+The fix was the same as the correct design choice: **exclude the large, regenerable directory.** That dropped the backup from ~65 GB to ~7 GB and took the run time from "crashes" to about five minutes.
 
-Two takeaways:
-
-1. **Exclude reproducible bulk on principle**, not just to save space. Checkpoints, caches, virtualenvs, and `node_modules` belong to other recovery paths (lockfiles, re-download, re-train). Your backup is for the irreplaceable state.
-2. **Know which `rsync` you're running.** If the destination is missing GNU `rsync`, install it — `brew install rsync` on macOS, your package manager on Linux. GNU `rsync` streams the file list incrementally and does not have the same up-front RAM spike. On a memory-constrained primary, this is not optional.
+1. **Exclude reproducible bulk on principle**, not just to save space. It belongs to other recovery paths (lockfiles, re-download, re-train).
+2. **Know which `rsync` you're running, on both ends.** An earlier version said to install GNU `rsync` if the *destination* lacks it. The memory spike is on the *sending* machine. GNU `rsync` builds its list in pieces, but only when both ends run version 3 or later, so install it on both. With the bulk excluded, `openrsync` can cope: the error lines in the source system's recent runs still have its format.
 
 ### Secrets: exclude them the same way git does
 
-A backup of an agent that touches API keys, tokens, or network device credentials will happily copy those secrets to a second machine and an offsite target — multiplying the places a leak can happen. Treat the backup exclude list as an extension of your `.gitignore` and your secrets discipline ([Safety](08-safety.md)):
+Treat the backup exclude list as an extension of your `.gitignore` and your secrets discipline ([Safety](08-safety.md)):
 
-- Exclude any pre-redaction backup files (e.g. `*.presweep-bak`) — they may contain unmasked secrets.
+- Exclude pre-redaction copies (e.g. `*.presweep-bak`). They may contain unmasked secrets.
 - Exclude project subdirectories that hold device configs or API keys.
 - Do **not** add `~/.ssh`, credential config dirs, or token stores as backup *sources* in the first place. The safest secret is the one the backup job never sees.
 
 ## Architecture
 
-Three layers, three purposes. Together they cover the failure modes that actually
-happen.
+Three layers, three purposes.
 
-```
+```text
 PRIMARY MACHINE (~/your-agent, ~/.agent, memory store, working dirs)
    │
-   ├── continuous ── git auto-push ────►  PRIVATE REMOTE (GitHub / self-hosted)
-   │   (source tree, on every commit)     → fast code recovery, zero cost
+   ├── daily ────── git push ──────────►  PRIVATE REMOTE
+   │   (committed source, all branches)   → code recovery and history
    │
-   ├── nightly ──── rsync over ssh ────►  PEER HOST (second machine on network)
-   │   (full tree, minus excludes)        /home/user/agent-backup/
-   │                                      → fast full recovery, same building
+   ├── nightly ──── rsync over ssh ────►  PEER HOST (second machine at home)
+   │   (full tree, minus excludes)        → fast full recovery, same building
    │
-   └── daily ───── encrypted archive ──►  CLOUD DRIVE (offsite)
-       (state + memory, gpg-encrypted)    → survives loss of both local machines
-                                          → the irreplaceable asset, doubly protected
+   └── daily ────── gated archive ─────►  CLOUD DRIVE (offsite, dated copies)
+       (state + memory snapshot)          → survives the building, IF the key does too
 ```
 
-The git auto-push layer is nearly free and handles the source tree continuously —
-no cron needed, just a hook or post-commit script. The peer-host rsync is broad
-and fast to restore from but lives in the same building. The encrypted cloud
-snapshot is narrow (the irreplaceable state) but survives a disaster that takes
-out the whole site. Together they cover: a single disk dies (restore from peer
-host), a site-level loss (restore memory from cloud, rebuild source from git),
-and an accidental bad commit (git history is the rollback).
+Together they cover a dead disk (restore from the peer host), the loss of the building (state from the cloud, source from git), and a bad commit (git history). One condition sits on the offsite layer: if it is encrypted, it is worth exactly as much as your copy of the key. See "The Key Must Outlive Both Machines".
 
-### Why three layers instead of two
+**Each backup job must run with no engine at all.** They are plain scripts started by the operating system's scheduler. None of them may need a session, a model or a harness tool. The day you need backups most may be the day the engine is gone.
 
-The previous two-layer model (LAN + offsite) left a gap: the source tree got one
-nightly rsync copy, but a bad commit that broke the agent mid-session had no fast
-rollback. Git auto-push fills that gap cheaply — the remote is both a backup and
-a revert surface. The encrypted cloud snapshot replaces a generic "object storage"
-placeholder with a concrete answer: GPG-encrypted archive pushed to a cloud drive,
-with a private key escrowed on both machines so either can decrypt.
+## Layer 1: Daily Git Push
 
-The three layers have non-overlapping failure modes, which is the point.
-
-## Layer 1: Git Auto-Push
-
-The agent source tree is a git repository. Every commit the agent makes during
-normal operation is already a versioned snapshot. All you have to add is a job
-that pushes those commits to a private remote automatically, without waiting for
-a human to run `git push`.
+The source tree is already versioned. What you add is a job that pushes it to a private remote on a schedule. In the source system that is once a day, with another push in the shutdown routine and at a cold start. It is not a push per commit, as an earlier version of this chapter claimed: a day's commits can be lost with the disk.
 
 ```bash
-#!/usr/bin/env bash
-# git-autopush.sh — push any local branches ahead of their remote
-set -euo pipefail
+#!/bin/bash
+# git-autopush.sh: push all local branches and tags to one private remote
+set -u
+REPO="$HOME/your-agent"
+REMOTE=origin
+LOG="$HOME/.agent/logs/git-autopush.log"
+ALERT="$HOME/your-agent/workers/alert.sh"      # your sender: <title> <message>
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
 
-REPO="${HOME}/your-agent"
-LOG="${HOME}/.agent/logs/git-autopush.log"
-mkdir -p "$(dirname "$LOG")"
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG"; }
+cd "$REPO" || { log "FAILED no repo"; "$ALERT" "Git push failed" "no repo"; exit 1; }
+git fetch --quiet "$REMOTE" 2>> "$LOG" || log "WARN fetch failed, trying the push anyway"
 
-cd "$REPO"
+git push --all "$REMOTE" >> "$LOG" 2>&1; branches=$?
+git push --tags "$REMOTE" >> "$LOG" 2>&1; tags=$?
 
-# Find branches ahead of their upstream and push each one
-AHEAD=$(git branch -r --no-merged HEAD 2>/dev/null | wc -l || echo 0)
-git for-each-ref --format='%(refname:short) %(upstream:trackshort)' refs/heads \
-    | while read -r branch track; do
-        if [[ "$track" == *">"* ]] || git log "origin/$branch...$branch" \
-           --oneline 2>/dev/null | grep -q .; then
-            log "pushing $branch"
-            git push origin "$branch" 2>&1 | tee -a "$LOG" || {
-                log "FAILED push $branch"
-                exit 1
-            }
-        fi
-      done
-
-# Verify: confirm remote SHA matches local HEAD on the current branch
-LOCAL=$(git rev-parse HEAD)
-BRANCH=$(git rev-parse --abbrev-ref HEAD)
-REMOTE=$(git ls-remote origin "refs/heads/$BRANCH" | awk '{print $1}')
-if [[ "$LOCAL" != "$REMOTE" ]]; then
-    log "FAILED divergence after push: local=$LOCAL remote=$REMOTE"
-    exit 1
+if [ "$branches" -eq 0 ] && [ "$tags" -eq 0 ]; then
+    log "OK head=$(git rev-parse --short HEAD)"
+    exit 0
 fi
-
-log "OK — $BRANCH up to date on remote"
+log "FAILED branches=$branches tags=$tags"
+"$ALERT" "Git push failed" "branches=$branches tags=$tags" || log "alert was not delivered"
+exit 1
 ```
 
-Run this on a schedule (e.g. every few hours, or triggered by the agent's normal
-session shutdown hook). The verification step — confirming the remote SHA matches
-local HEAD — is what turns the push into a confirmed backup, not just a hope. A
-divergence means the push silently failed; surface it via your push-notification
-channel.
+The earlier sample computed a count of branches ahead that nothing used, and it counted the wrong thing. If you copied it, replace it.
 
-Two notes on scope: (1) push only to **private** remotes — a git push to a public
-repo is a potential secrets leak and needs a separate decision. (2) Use the same
-exclude discipline you apply to rsync: large model checkpoints and training
-artifacts should live in `.gitignore`, not in the repo getting pushed.
+- **The permission is given once, in writing.** The operator allows this push for one named private remote ([Autonomy](13-autonomy.md)). A public remote needs a separate decision.
+- **No force.** A rejected push is a finding for a person.
+- **It does not carry uncommitted work.** The mirror in Layer 2 does.
+- **The "no repo" alert needs a sender outside the repository.** The sample's sender lives inside it, so point `ALERT` at a copy kept elsewhere, or leave this case to an outside reader (see "An Outside Reader for Each Backup").
+- Large checkpoints belong in `.gitignore`, not in the repo being pushed.
 
-## Layer 2: The rsync Snapshot
+**How you know it works:** compare `git ls-remote origin` with your local branches now and then.
 
-A single bash script, run nightly by launchd. It rsyncs each source directory to a matching subdir on the backup host, applies the exclude list, logs a per-source summary, and records a `FAILED` line on any non-zero exit so failures are never silent.
+## Layer 2: The rsync Mirror
+
+One script, run nightly. It mirrors each source into its own folder on the backup host, says which legs worked, and writes a success stamp only when each of them did.
 
 ```bash
-#!/usr/bin/env bash
-# backup-to-host.sh — nightly rsync of agent state to a LAN backup host
-#
-# Sources: ~/your-agent, ~/.agent, plus operator working dirs, plus memory store
-# Target:  user@backup-host:/home/user/agent-backup/
-#
-# EXCLUSIONS:
-#   - *.presweep-bak              (may contain pre-redaction secrets)
-#   - <project>/secrets-or-creds/ (device configs / API keys)
-#   - <project>/checkpoints/      (large, reproducible, stored elsewhere)
-#   - node_modules/ .venv/ venv/ __pycache__/ *.pyc .DS_Store (bulk/junk)
-#   - transient flags + socket files
-#
-# NOT a source (intentional — stays off backup): ~/.ssh, credential config dirs
+#!/bin/bash
+# backup-to-host.sh: nightly mirror of the agent to a second machine
+set -uo pipefail
+DEST="user@backup-host:agent-backup"           # create this folder there once
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=10"
+LOG="$HOME/.agent/logs/backup-to-host.log"
+STAMP="$HOME/.agent/state/backup-last-success.json"
+ALERT="$HOME/your-agent/workers/alert.sh"      # your sender: <title> <message>
+OK=()
+FAILED=()
+EXCLUDES=(
+    --exclude='*.presweep-bak' --exclude='secrets/' --exclude='credentials/'
+    --exclude='.env*' --exclude='*.pem' --exclude='*.key' --exclude='*.p8' --exclude='*.p12'
+    --exclude='*token.json' --exclude='id_rsa' --exclude='id_ed25519'   # *.key also drops Keynote files
+    --exclude='checkpoints/' --exclude='node_modules/' --exclude='.venv/' --exclude='venv/'
+    --exclude='__pycache__/' --exclude='.DS_Store' --exclude='*.sock'
+)
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
 
-set -euo pipefail
-
-REMOTE_HOST="user@backup-host"
-REMOTE_BASE="/home/user/agent-backup"
-LOG_FILE="${HOME}/.agent/logs/backup-to-host.log"
-
-mkdir -p "$(dirname "$LOG_FILE")"
-
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"; }
-
-# Args: <local-src> <remote-subdir>
-rsync_source() {
-    local src="$1" dest_name="$2"
-    local dest="${REMOTE_HOST}:${REMOTE_BASE}/${dest_name}/"
-
-    if [[ ! -e "$src" ]]; then
-        log "SKIP $src — does not exist locally"
-        return 0
-    fi
-
-    log "rsync: $src → $dest"
-
-    local out exit=0
-    out=$(rsync \
-        -az \
-        --delete \
-        --delete-excluded \
-        -e ssh \
-        --exclude='*.presweep-bak' \
-        --exclude='secrets/' \
-        --exclude='checkpoints/' \
-        --exclude='node_modules/' \
-        --exclude='.venv/' \
-        --exclude='venv/' \
-        --exclude='__pycache__/' \
-        --exclude='*.pyc' \
-        --exclude='.DS_Store' \
-        --exclude='*.sock' \
-        --exclude='*.socket' \
-        --stats \
-        "$src/" "$dest" 2>&1) || exit=$?
-
-    if [[ $exit -ne 0 ]]; then
-        log "FAILED rsync $src → $dest (exit $exit)"
-        echo "$out" | tee -a "$LOG_FILE"
-        return $exit
-    fi
-
-    local summary
-    summary=$(echo "$out" | grep -E \
-        'Number of files|files transferred|Total.*file size|Literal data' | head -6)
-    log "OK — $dest_name:"
-    echo "$summary" | while IFS= read -r line; do log "  $line"; done
+only_vanished() {        # <rsync exit> <rsync output>: true if vanished files are the only errors
+    [[ "$1" == 23 || "$1" == 24 ]] || return 1
+    local errors vanished
+    errors=$(grep -cE '^(rsync(\([0-9]+\))?: |file has vanished: )' <<< "$2")
+    vanished=$(grep -cE '^file has vanished: |^rsync\([0-9]+\): error: .*No such file' <<< "$2")
+    (( errors > 0 && errors == vanished ))
 }
 
-log "======================================== backup START"
-OVERALL=0
-rsync_source "${HOME}/your-agent"  "agent-src"   || OVERALL=$?
-rsync_source "${HOME}/.agent"      "agent-state" || OVERALL=$?
-rsync_source "${HOME}/notes"       "notes"       || OVERALL=$?
-rsync_source "${HOME}/.agent-memory" "memory"    || OVERALL=$?
+mirror() {               # <name> <source dir> [extra rsync flags]
+    local name=$1 src=$2 out rc=0 del="--delete --delete-excluded"
+    [[ "$name" == transcripts ]] && del=""      # additive: nothing is deleted on the peer, but a changed file is still replaced
+    shift 2
+    if [[ ! -d "$src" ]]; then
+        log "FAILED $name: $src is missing"
+        FAILED+=("$name(missing)")
+        return
+    fi
+    out=$(rsync -az $del --stats -e "$SSH" \
+        "${EXCLUDES[@]}" "$@" "$src/" "$DEST/$name/" 2>&1) || rc=$?
+    printf '%s\n' "$out" >> "$LOG"
+    if (( rc == 0 )) || only_vanished "$rc" "$out"; then
+        log "OK $name (exit $rc)"
+        OK+=("$name")
+    else
+        log "FAILED $name (exit $rc)"
+        FAILED+=("$name(exit $rc)")
+    fi
+}
 
-if [[ $OVERALL -ne 0 ]]; then
-    log "FAILED backup completed with errors (exit $OVERALL)"
-else
-    log "backup COMPLETE — all sources synced"
-fi
-log "======================================== backup END"
-exit $OVERALL
-```
+log "backup START"
+mirror memory      "$HOME/.agent-snapshots/memory"     # small and irreplaceable first
+mirror agent-state "$HOME/.agent"
+mirror notes       "$HOME/notes"
+mirror agent-src   "$HOME/your-agent"
+mirror transcripts "$HOME/transcript-archive"          # built under "Transcripts" below
 
-### Notes on the rsync flags
-
-- **`-az`** — archive mode (preserve timestamps, permissions, symlinks) plus compression over the wire. Compression matters on a LAN only marginally, but it is free for text-heavy state.
-- **`--delete` and `--delete-excluded`** — make the backup a *mirror*, not an accumulating pile. A file deleted on the primary is deleted on the backup. **This is a double-edged sword:** if a bug or a bad command nukes your memory store on the primary, the next nightly run faithfully nukes the backup copy too. A mirror protects against disk failure, *not* against bad writes. If you want protection against accidental deletion, add a versioned or snapshot-style target (a second timestamped copy, or a filesystem with snapshots like ZFS/APFS on the backup host) — do not rely on the mirror alone for that.
-- **`--stats`** — emits the file-count and byte-count summary the script greps for. This is your verification surface (next section).
-- **Per-source subdirs** — mirroring each source into its own named subdir (`agent-src/`, `agent-state/`, `memory/`) keeps the backup browsable and lets a partial restore target one tree without touching the others.
-
-## Layer 3: Encrypted Cloud Snapshot
-
-The peer-host rsync already includes the memory store, but it lives in the same building as the primary. The state directory and memory graph are worth a second, independent copy offsite. Because they are small (the memory graph is a compact database, the state dir is text files), a daily push to a cloud drive costs almost nothing.
-
-**Encrypt before upload.** A cloud drive backup of an agent that handles API keys and private notes will faithfully copy all of that to a third-party service unless you encrypt first. GPG asymmetric encryption is the practical choice: encrypt the archive to a key escrowed on both local machines so either can decrypt; the cloud sees only ciphertext.
-
-The secret-scan gate matters here too: before archiving, verify no plaintext credential files are included. The archive should contain the state and memory you cannot rebuild — not the secrets you can rotate.
-
-```bash
-#!/usr/bin/env bash
-# state-offsite.sh — daily encrypted snapshot of agent state to a cloud drive
-set -euo pipefail
-
-STATE_DIR="${HOME}/.agent"
-MEM_DIR="${HOME}/.agent-memory"
-STAMP=$(date '+%Y-%m-%d')
-ARCHIVE="/tmp/agent-state-${STAMP}.tar.gz"
-ENCRYPTED="/tmp/agent-state-${STAMP}.tar.gz.gpg"
-LOG_FILE="${HOME}/.agent/logs/state-offsite.log"
-mkdir -p "$(dirname "$LOG_FILE")"
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"; }
-
-log "state-offsite START"
-
-# Archive state + memory, excluding secrets and bulk
-tar -czf "$ARCHIVE" \
-    --exclude='secrets' \
-    --exclude='credentials' \
-    --exclude='*.sock' \
-    -C "$(dirname "$STATE_DIR")" "$(basename "$STATE_DIR")" \
-    -C "$(dirname "$MEM_DIR")" "$(basename "$MEM_DIR")"
-
-# Encrypt to a key both local machines can decrypt
-# Replace KEYID with your GPG key fingerprint
-gpg --batch --yes --encrypt -r YOUR_BACKUP_KEYID -o "$ENCRYPTED" "$ARCHIVE"
-rm -f "$ARCHIVE"
-
-# Upload to cloud drive — adapt to your provider's CLI or MCP tool.
-# The point: one small encrypted file, one daily upload, dated for point-in-time recovery.
-if upload-to-cloud "backups/state/${STAMP}.tar.gz.gpg" "$ENCRYPTED"; then
-    log "OK — uploaded state-${STAMP}.tar.gz.gpg ($(du -h "$ENCRYPTED" | cut -f1))"
-    rm -f "$ENCRYPTED"
-else
-    log "FAILED — cloud upload of ${STAMP}.tar.gz.gpg"
-    rm -f "$ENCRYPTED"
+if (( ${#FAILED[@]} > 0 )); then
+    msg="synced: ${OK[*]:-none}; failed: ${FAILED[*]}"
+    log "backup INCOMPLETE $msg"
+    "$ALERT" "Backup failed" "$msg" || log "alert was not delivered"
     exit 1
 fi
-
-log "state-offsite END"
+printf '{"last_success": %s}\n' "$(date +%s)" > "$STAMP.tmp" && mv "$STAMP.tmp" "$STAMP" || {
+    log "FAILED stamp not written"
+    "$ALERT" "Backup stamp failed" "all legs synced, stamp not written" || log "alert was not delivered"
+    exit 1
+}
+log "backup COMPLETE"
 ```
 
-Three design choices worth calling out:
+**Why a non-zero exit is not enough to say "failed".** The state directory changes while it is being read. A file listed at the start can be gone when its turn comes, and `rsync` then exits 23 or 24. The earlier sample called that a failed backup. In one incident a good run was marked that way, and a day later it read as "no backup in 2 days". The rule is stated positively: there is at least one error line, *and* each one is a vanished file. No error lines with exit 23 stays a failure, because then the script could not read the output.
 
-- **Encrypt before upload.** Plaintext agent state on a cloud drive is a secrets leak waiting for a breach. Encrypt to a key you control; escrow the private key on both local machines. The cloud sees only ciphertext.
-- **Dated archives, not a single overwriting file.** Keeping `2026-03-14.tar.gz.gpg`, `2026-03-15.tar.gz.gpg`, ... gives you point-in-time recovery. If a corruption slips into the store and you don't notice for two days, you can restore from before it happened. Prune to a rolling window (e.g. last 30 daily) so the cloud cost stays bounded.
-- **Secret-scan before archiving.** Exclude credential dirs and token stores from the tar explicitly. Never leave a gap where a plaintext secret can slip into a cloud upload — the exclusion list and the encryption are complementary, not alternatives.
+**Notes on the flags:**
 
-## Storage Watchdog
+- **`--delete` and `--delete-excluded`** make a *mirror*, not an accumulating pile. **This is double-edged:** if a bad command empties your state on the primary, the next run empties the copy too. A mirror protects against disk failure, *not* against bad writes. The dated copies in Layer 3 do that job. The transcripts leg runs without it, because no dated copy stands behind that archive. A file damaged on the primary still replaces its copy there. The source system's leg does delete.
+- **`BatchMode=yes`** makes `ssh` fail instead of waiting for a password nobody will type.
+- **One folder per source** keeps the backup browsable and allows a partial restore.
 
-With three backup layers running, one new question arises: what happens when a
-backup destination runs out of space? The right answer is not "the backup silently
-starts failing" — it's a proactive warning that lets you act before the space
-runs out.
+### Leg Order, Windows and Resume
 
-A small daily watchdog checks free space on each destination and sends a push
-notification when any crosses a low threshold:
+When one job copies several trees, the order decides what you have if it is cut short. In one run a slow 20 GB leg went first, and the machine shut down for its scheduled restart before any agent state had been copied.
+
+- **Small and irreplaceable first, large and additive last.** An additive leg (no `--delete`) catches up on the next run. A missed state leg is a night with no copy.
+- **Fit the job between the power-off times,** with room for a slow night.
+- **Wait for jobs that write into a tree you are about to read, with a limit.** The source system waits up to 20 minutes and then goes ahead.
+- **Let large files resume.** On the additive leg, `--partial-dir=.rsync-partial` keeps what arrived. Without it, one interrupted transfer threw away 6 GB of 10.
+- **Give each leg a time limit,** so that a hung one does not take the others with it. The source system's script does not have this yet.
+- **Say which legs did sync.** "No offsite copy" was the alert text on a night when six of seven legs had worked.
+
+**How you know it works:** the log shows a finish time well before the next shutdown, and a run you interrupt continues where it stopped.
+
+## Layer 3: The Offsite Archive
+
+The mirror lives in the same building as the primary. State and memory need a second, independent copy elsewhere, dated, so you can go back past a corruption you noticed late.
+
+### Snapshot Databases, Do Not Copy Them
+
+A memory store that is being written cannot be backed up safely by copying its file. The copy can be torn, or miss recent writes still held in a side file. Use the database's own backup call, check the result, and archive that.
 
 ```python
 #!/usr/bin/env python3
-# storage-watchdog.py — daily disk-space check for all backup destinations
-import shutil, subprocess, sys
+"""memory-snapshot.py: a consistent, checked copy of the memory store; keeps 7."""
+import sqlite3
+from datetime import date
+from pathlib import Path
 
-DESTINATIONS = [
-    ("local /",        "/"),
-    # Add remote checks via paramiko or ssh subprocess as needed
-]
-THRESHOLD_PCT = 10.0  # warn below 10% free
+STORE = Path.home() / ".agent-memory/memory.db"
+OUT = Path.home() / ".agent-snapshots/memory"
+KEEP = 7
+COUNT = "SELECT count(*) FROM YOUR_MAIN_TABLE"
+MAX_DROP = 0.10    # refuse if more than this share of the rows is gone
 
-def check_local(path):
-    total, used, free = shutil.disk_usage(path)
-    pct_free = (free / total) * 100
-    return pct_free, free // (1024**3)  # percent free, GB free
+OUT.mkdir(parents=True, exist_ok=True, mode=0o700)
+final = OUT / f"memory-{date.today().isoformat()}.db"
+partial = OUT / (final.name + ".partial")
+partial.unlink(missing_ok=True)
 
-def notify(msg):
-    # Replace with your push-notification CLI or MCP call
-    subprocess.run(["push-notify", "--title", "STORAGE WARN", "--message", msg])
+source = sqlite3.connect(f"file:{STORE}?mode=ro", uri=True)
+target = sqlite3.connect(partial)
+try:
+    source.backup(target)
+    verdict = target.execute("PRAGMA quick_check").fetchone()[0]
+    rows = target.execute(COUNT).fetchone()[0]
+finally:
+    target.close()
+    source.close()
 
-for label, path in DESTINATIONS:
-    pct, gb = check_local(path)
-    if pct < THRESHOLD_PCT:
-        notify(f"{label}: {pct:.1f}% free ({gb}GB). Buy more storage.")
+if verdict != "ok":
+    raise SystemExit(f"snapshot failed its check: {verdict}")
+existing = sorted(OUT.glob("memory-*.db"))
+if existing:
+    newest = sqlite3.connect(f"file:{existing[-1]}?immutable=1", uri=True)
+    before = newest.execute(COUNT).fetchone()[0]
+    newest.close()
+    if rows < before * (1 - MAX_DROP):
+        raise SystemExit(f"refused: {rows} rows, the newest snapshot has {before}")
+partial.replace(final)
+for old in sorted(OUT.glob("memory-*.db"))[:-KEEP]:
+    old.unlink()
 ```
 
-Key design choice: **one alert per threshold crossing per destination per day**,
-never a storm. The watchdog fires at most once daily per destination (dedup guard
-same as the backup scripts), and only when the threshold is crossed. Routine
-"all clear" runs are silent. You should hear from the watchdog rarely; when you
-do hear from it, it matters.
+**Do not fall back to a plain file copy if the backup call fails.** The source system's older memory job does that and logs a warning, which turns a loud failure into a doubtful copy. Its newer job for private stores has no fallback and runs `quick_check`.
 
-## Scheduling with launchd
+**Keep this as its own small job, with its own upload and its own retention.** Then a refused or failed state archive does not stop the most valuable copy. A full cloud quota still stops both. `quick_check` passes on an empty database too, so the sample also counts the rows of one table and stops if more than 10% are gone since the newest snapshot. `offsite.sh` below then alerts and does not prune. A slower loss gets past it. If a person confirms that the drop is real, raise `MAX_DROP` for one run. The source system's memory job has no such count check.
 
-All three jobs run on a schedule via launchd (systemd timers on Linux — same shape, see [OS Integration](04-os-integration.md)). Here is the nightly peer-host snapshot:
+### Build, Then Open What You Built
+
+An earlier version said to scan for secrets "before archiving", above a script that contained no scan, only two excluded folder names. Exclusions say what you meant to leave out. The gate has to open the **built archive** and look at what is in it.
+
+```python
+#!/usr/bin/env python3
+"""offsite-archive.py OUT: build the archive, then refuse it if it is too big or holds a secret."""
+import io
+import os
+import re
+import sys
+import tarfile
+from pathlib import Path
+
+HOME = Path.home()
+SOURCES = [".agent", "notes"]                       # the memory snapshot travels on its own
+LAST = HOME / ".agent/state/offsite-last-size"      # bytes, written after a checked upload
+CEILING_MB, JUMP_MB = 150, 10
+MB = 1024 * 1024
+SKIP_DIR = re.compile(r"secrets|credentials|logs|\.?venvs?|node_modules"
+                      r"|.*(chrome|chromium|browser|firefox)-profile|(quarantine|untrusted).*")
+SECRET_NAME = re.compile(r".*\.(pem|key|p8|p12)|.*token\.json|id_(rsa|ed25519)|\.env.*", re.I)
+SECRET_TEXT = re.compile(
+    rb"-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----|\bAKIA[0-9A-Z]{16}\b"
+    rb'|"[A-Za-z0-9_]*(api_?key|client_secret|password|access_token|refresh_token)"\s*:\s*"[^"]{8,}"', re.I)
+
+
+def walk_error(error):
+    if not isinstance(error, FileNotFoundError):    # a folder that vanished is normal
+        raise error
+
+
+def build(out):
+    skipped = []
+    with tarfile.open(out, "w:gz") as tar:
+        for source in SOURCES:
+            if not (HOME / source).is_dir():
+                sys.exit(f"REFUSED: source is missing: {source}")
+            for root, dirs, files in os.walk(HOME / source, onerror=walk_error):
+                skipped += [os.path.join(root, d) for d in dirs if SKIP_DIR.fullmatch(d)]
+                dirs[:] = [d for d in dirs if not SKIP_DIR.fullmatch(d)]
+                paths = [os.path.join(root, name) for name in dirs + files]
+                skipped += [p for p in paths if os.path.islink(p)]      # links are not followed
+                for path in (Path(root) / name for name in files):
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    try:
+                        data = path.read_bytes()
+                        info = tar.gettarinfo(path, str(path.relative_to(HOME)))
+                    except FileNotFoundError:
+                        continue
+                    info.type, info.size = tarfile.REGTYPE, len(data)
+                    tar.addfile(info, io.BytesIO(data))
+    return skipped
+
+
+def problems(out):
+    size = out.stat().st_size
+    if size > CEILING_MB * MB:
+        yield f"{size / MB:.1f} MB is over the {CEILING_MB} MB ceiling"
+    if LAST.exists() and size - int(LAST.read_text()) > JUMP_MB * MB:
+        yield f"grew more than {JUMP_MB} MB since the last uploaded archive"
+    with tarfile.open(out) as tar:
+        for member in tar:
+            if SECRET_NAME.fullmatch(os.path.basename(member.name)):
+                yield f"secret-named file: {member.name}"
+            elif SECRET_TEXT.search(tar.extractfile(member).read()):
+                yield f"secret-shaped text in: {member.name}"      # name the file, not the value
+
+
+archive = Path(sys.argv[1])
+skipped = build(archive)
+found = list(problems(archive))
+if found:
+    sys.exit("REFUSED:\n" + "\n".join(found))
+print(f"OK {archive.stat().st_size} bytes; skipped folders and links: {', '.join(skipped) or 'none'}")
+```
+
+If this program crashes, it exits non-zero, and the caller below stops before the upload. The scan matches known shapes. A secret in another form gets past it, so it backs up the exclude list and the encryption and replaces neither. Symbolic links inside a source folder are not followed: the `OK` line names those it meets, and what they point to is not added.
+
+### Encrypt, Upload, Fetch It Back
+
+One script, run as two scheduled jobs: `offsite.sh memory` and `offsite.sh state`. A refused state archive then does not hold back the memory copy.
+
+```bash
+#!/bin/bash
+# offsite.sh memory|state: make the file, encrypt, upload, fetch it back, and only then prune
+set -euo pipefail
+umask 077
+LANE=${1:-}
+HERE="$HOME/your-agent/workers/backup"
+LOG="$HOME/.agent/logs/offsite-$LANE.log"
+ALERT="$HOME/your-agent/workers/alert.sh"      # your sender: <title> <message>
+KEY="YOUR_BACKUP_KEY_FINGERPRINT"
+TODAY=$(date +%F)
+WORK=$(mktemp -d)
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
+finish() {
+    local rc=$?
+    rm -rf "$WORK"
+    [ "$rc" -eq 0 ] && return
+    log "FAILED (exit $rc)" || true            # an unwritable log must not stop the alert
+    "$ALERT" "Offsite backup failed: $LANE" "exit $rc, see $LOG" || log "alert was not delivered"
+}
+trap finish EXIT
+[ -d "${LOG%/*}" ] || mkdir "${LOG%/*}"        # no -p: a missing ~/.agent must stay a failure
+exec 2>> "$LOG"                                # gpg and cloud errors go where the alert points
+
+case "$LANE" in
+    memory) FILE="$HOME/.agent-snapshots/memory/memory-$TODAY.db"
+            python3 "$HERE/memory-snapshot.py" >> "$LOG" 2>&1 ;;
+    state)  FILE="$WORK/state-$TODAY.tar.gz"
+            python3 "$HERE/offsite-archive.py" "$FILE" >> "$LOG" 2>&1 ;;
+    *)      log "unknown lane"; exit 2 ;;
+esac
+NAME="$(basename "$FILE").gpg"
+gpg --batch --yes --encrypt --recipient "$KEY" --output "$WORK/$NAME" "$FILE"
+
+# cloud-put, cloud-get, cloud-prune: small commands you write over your provider's API
+cloud-put "$WORK/$NAME" "backups/$LANE/$NAME"
+cloud-get "backups/$LANE/$NAME" "$WORK/fetched.gpg"
+gpg --batch --quiet --decrypt "$WORK/fetched.gpg" | cmp - "$FILE" >&2
+
+if [ "$LANE" = state ]; then
+    wc -c < "$FILE" > "$HOME/.agent/state/offsite-last-size"
+fi
+cloud-prune "backups/$LANE" 7
+log "COMPLETE $NAME"
+```
+
+- **Dated archives, not one overwriting file.** The source system keeps 7 daily copies of the state archive and of the memory database, and 3 weekly copies of large encrypted snapshots. A corruption older than your oldest copy is not recoverable, so choose the window by how late you tend to notice.
+- **Prune after the proof.** If the new copy does not come back intact, the old ones stay.
+- **Plain API client, no harness tool.** An earlier version suggested an MCP tool for the upload. That ties the backup to a running engine.
+- **The proof needs the private key on this machine,** usable without a prompt. That is a real exposure, and it is why the key also has to exist somewhere else.
+
+**How the source system differs.** It encrypts its private stores and the large snapshots of a second agent. Its daily state archive is filtered and scanned but **not encrypted**, and the daily memory copy is not encrypted either. The advice here is stricter: a scan misses things, and a memory graph is private even when it holds no credentials.
+
+### The Key Must Outlive Both Machines
+
+An earlier version of this chapter kept the private key "on both local machines" and said the cloud copy survives the loss of both. That is wrong. If both are lost, the cloud holds ciphertext that nobody can open. **If you followed it, fix this first.**
+
+1. **Put a copy of the private key, of whatever unlocks it, and of the sign-ins for the cloud account and the git host (with any second factor they need) somewhere that shares no fate** with the two machines or with the cloud account holding the archive. A password manager the operator can open from any device works. So does paper in another building.
+2. **Add a line to your [break-glass page](16-break-glass.md) saying where they are.** The person who needs them may have no agent to ask. Note the version of the encryption tool too: some of the source system's archives need GnuPG 2.3 or later.
+3. **Try it once:** decrypt an archive on a machine that has never held the key, using only what the page says. Then remove the key from that machine.
+4. **If the operator decides not to escrow a key, write that down as an accepted loss,** with what it covers.
+
+The source system has the shape of the old mistake, as its written procedure names only the two machines. So this section is the correction and not a report of something exercised.
+
+## Gates and Classes
+
+### Size Gates
+
+State directories attract bulk: downloads, build output, browser profiles, model files. One day's debris can fill the cloud quota, or turn a five-minute job into one that is still running at shutdown. Two limits, checked on the finished archive before the upload:
+
+- **A hard ceiling.** In the source system, 150 MB.
+- **A limit on growth since the last *uploaded* archive.** There, 10 MB. Comparing with the last uploaded one matters: a refused night must not become the new normal.
+
+When a gate trips, name the folder that grew and fix the exclusion. Do not raise the ceiling to quiet the alarm. If the growth is real state, a person can waive the growth limit for one run. Record the size of each top-level folder every night, so "what grew" is a subtraction and not a search.
+
+**The blind spot: both limits look for an archive that is too big.** Neither the source system's state job nor the sample above refuses one that shrank. If the state folder lost most of its files, the small archive could upload as a good one, and after seven such uploads the last good copy would be pruned.
+
+**Do the build as a dry run hours earlier.** `offsite-archive.py` uploads nothing, so running it in the evening tells you whether the night's run will pass while there is time to act. Use the same code for both verdicts, or they will drift apart.
+
+### Exclude by Shape, Declare Bulk by Class
+
+A list of excluded folder names reopens the hole with each new sibling. The source system had excluded `staged` and `staging` when `stage` came along. So:
+
+- **Exclude by kind:** any browser profile, any quarantine folder, any build archive.
+- **Inside output trees, deny by default** and list what to keep.
+- **Test the rules in both directions.** An exclusion that is too wide loses state silently. Each rule gets a path it must drop and a similar path it must keep.
+
+Then keep a small registry in which each large path is declared:
+
+| Class | Meaning | Where it may go |
+|---|---|---|
+| durable | State you cannot rebuild | The destinations named in its row |
+| regenerable | Can be built or downloaded again | Usually nowhere |
+| third-party | Someone else's material | Not to the cloud |
+| private | Personal data under a rule of its own | Not in the general cloud archive |
+
+A nightly scan asks the backup jobs themselves what they would carry and compares that with the registry. It reports what is undeclared, what has grown past its row, and what reaches a destination it should not. The last kind repeats each night until it is fixed, and so does "could not read a tree". See [Monitoring you can believe](18-monitoring.md).
+
+### Each Destination Has Its Own Privacy Rule
+
+"Backed up" is not one permission. Some data may go to a second machine at home but not to a cloud provider. Some may go to the cloud only encrypted. Some may not leave the primary machine in any form. In the source system, learned personal profiles, medical images, identity documents and signatures each needed a rule of their own. Whose data it is decides who sets the rule.
+
+For a sensitive folder, use an **allow-list**: a file leaves only if it is named. Being encrypted is not in itself permission to leave. If the list is missing or unreadable, nothing from the folder is sent and an alert goes out. The alert matters, because "send nothing" also means that the one file you did want offsite has stopped going.
+
+**How you know it works:** drop a test file into the folder, build the archive, and look for it in the listing.
+
+### Before Removing a "Redundant" Copy, Find What Reads It
+
+A copy that looks redundant by count can be the link through which the other copies arrive. In one case a local folder of large snapshots was nearly dropped because two other places held them. Both were fed from that folder.
+
+Search the backup jobs for the path first. Release an older copy only after the next destination confirms that it holds the same size or hash.
+
+## Transcripts: Archive, Do Not Mirror
+
+The conversation record cannot be regenerated, and a harness may prune it. Claude Code deletes transcripts after 30 days by default (the `cleanupPeriodDays` setting). Copy them nightly **without deletion**, so that a cleanup upstream does not reach the archive. Keep the archive outside the harness's folder, and give it a leg of its own in the mirror. In the source system it reaches the second machine and by decision not the cloud, so the loss of the building loses it.
+
+- **Compress per file and test each one** before it replaces the old copy.
+- **Check the count:** the archive must hold at least as many files as the source.
+- **Keep that check separate per source.** A combined count was silently disarmed for three nights because one retired machine could not be read, and the live source went unchecked with it. A count that could not be read is a failure to report, not a pass.
+- **Include each agent and each harness you run.** An audit found that a second agent's newer transcripts were held only in a snapshot that rolls over after seven days.
+
+Transcripts can hold secrets and other people's words. Give the archive its own destination rule.
+
+**How you know it works:** put a dummy file in the archive that the source does not have. It should still be there after the next run.
+
+## Storage Watchdog
+
+What happens when a destination runs out of space? A small daily job checks and warns before the backups start failing.
+
+```python
+#!/usr/bin/env python3
+"""storage-watchdog.py: daily free-space check for each backup destination."""
+import shutil
+import subprocess
+from pathlib import Path
+
+ALERT = str(Path.home() / "your-agent/workers/alert.sh")    # your sender: <title> <message>
+WARN_BELOW = 10.0    # percent free
+
+
+def local_free(path):
+    usage = shutil.disk_usage(path)
+    return 100 * usage.free / usage.total
+
+
+def remote_free(host):
+    line = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, "df -P / | tail -1"],
+        capture_output=True, text=True, timeout=20, check=True).stdout
+    return 100 - float(line.split()[4].rstrip("%"))
+
+
+for name, probe, target in [("primary", local_free, "/"),
+                            ("backup host", remote_free, "user@backup-host")]:
+    try:
+        free = probe(target)
+        message = f"{name}: {free:.1f}% free" if free < WARN_BELOW else None
+    except Exception as error:
+        message = f"{name}: cannot read free space ({type(error).__name__})"
+    if message:
+        subprocess.run([ALERT, "Backup storage", message], timeout=60, check=True)
+```
+
+Run it once a day, and you get at most one alert per destination per day. Add your cloud quota and the size limit of your git host. The source system's own watchdog only *logs* a destination it could not reach. The sample alerts on that, because a check that could not look should say so.
+
+## Scheduling
+
+The jobs run from the operating system's scheduler (launchd here; systemd timers on Linux, see [OS Integration](04-os-integration.md)). Here is the nightly mirror:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -356,28 +552,22 @@ All three jobs run on a schedule via launchd (systemd timers on Linux — same s
 <dict>
     <key>Label</key>
     <string>com.your-agent.backup</string>
-
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
         <string>/Users/you/your-agent/workers/backup/backup-to-host.sh</string>
     </array>
-
     <key>StartCalendarInterval</key>
     <dict>
-        <key>Hour</key><integer>3</integer>
+        <key>Hour</key><integer>0</integer>
         <key>Minute</key><integer>30</integer>
     </dict>
-
-    <key>StandardOutPath</key>
-    <string>/Users/you/.agent/logs/backup.log</string>
     <key>StandardErrorPath</key>
     <string>/Users/you/.agent/logs/backup.err</string>
-
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>HOME</key>
         <string>/Users/you</string>
     </dict>
@@ -385,82 +575,104 @@ All three jobs run on a schedule via launchd (systemd timers on Linux — same s
 </plist>
 ```
 
-Load it with `launchctl load ~/Library/LaunchAgents/com.your-agent.backup.plist`.
-
-Two scheduling gotchas, both covered more generally in [Lessons Learned](11-lessons-learned.md):
-
-- **The wake-from-sleep timing gotcha.** launchd does **not** queue missed runs while the machine is asleep, and a `StartCalendarInterval` job scheduled for 3:30 AM will instead fire *whenever the machine next wakes* if it was asleep at 3:30 — possibly mid-morning while the operator is using it, dragging disk and network. Two mitigations: install GNU `rsync` so the run is cheap whenever it fires, and (better) add a **deduplication guard** so a delayed run that overlaps the next scheduled run does not double-execute.
-- **Deduplication.** Same pattern as every other scheduled job — a date-stamped marker file. A backup that fires twice in a day is wasteful but harmless; one that fires four times because the machine woke, slept, and woke again is just noise in the logs. The cold-start hook can also trigger a backfill backup if it notices no successful run today, which means the dedup guard is load-bearing:
-
-```bash
-RAN_FILE="${HOME}/.agent/state/backup-last-run"
-TODAY=$(date '+%Y-%m-%d')
-if [[ -f "$RAN_FILE" && "$(cat "$RAN_FILE")" == "$TODAY" ]]; then
-    log "Already backed up today — skipping"
-    exit 0
-fi
-# ... run the backup ...
-echo "$TODAY" > "$RAN_FILE"
-```
+- **Pick the hour by when the machine goes off.** An earlier version started in the small hours, close to a scheduled restart. In the source system that layout cut off the long leg, and left no failure line, because a killed job does not write one. It now starts at 00:30.
+- **Load it** with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.your-agent.backup.plist`.
+- **Order the chain.** The memory job runs before the mirror, which carries its snapshot to the peer host.
+- **Sleep and power-off differ.** A calendar job whose time passes while the machine sleeps runs when it next wakes, possibly mid-morning. If the machine was off, the run is missed.
+- **Backfill and duplicates.** A script at boot or cold start can notice a missed run and start it. Then the job has to skip when the last *success* is recent, or it uploads twice. The marker pattern, and its limits, are in [Lessons Learned](11-lessons-learned.md).
 
 ## Verification and Failure Alerting
 
 > A backup you have never restored is a hope, not a backup.
 
-Both halves of that sentence cost people their data. The fix is cheap.
+### Let the Job Prove the Restore
 
-**Verify each run.** The `--stats` output already gives you file counts and byte totals per source. Sanity-check them: a backup that suddenly transferred *zero* files for the memory store, or whose total size dropped by 90% overnight, is telling you something broke (a moved directory, a too-aggressive exclude, a `--delete` that mirrored a deletion you did not intend). A lightweight delta check on the logged totals catches these:
+An earlier version said to test a restore once a quarter, by hand. For the encrypted copies the source system now has the job do it: fetch the object back, compare size and hash with what was sent, then decrypt and list it through a pipe, with no plaintext archive on disk. The private store does this on each run, before old copies are pruned. The large snapshot does it when it first lands and again every 7 days, because fetching 10 GB each night was most of the machine's inbound traffic.
 
-```bash
-# After the run, compare today's logged file count for the memory store
-# against yesterday's. A large unexplained drop is a red flag, not success.
-COUNT=$(grep -A2 'memory:' "$LOG_FILE" | grep 'Number of files' | tail -1 | grep -oE '[0-9,]+' | head -1)
-log "memory store: $COUNT files this run"
-```
+The `offsite.sh` sample compares the decrypted bytes with the original instead of listing them.
 
-**Periodically do a real restore.** Once a quarter, restore the memory store from the backup into a scratch location and confirm the agent can actually read it — load it, run a recall query, check the entry count matches. A dry-run restore (`rsync -n` from the backup host back to a temp dir) confirms the files are reachable; an actual load confirms they are *usable*. The difference between those two is where silent corruption hides.
+Know what that shows. The bytes came back, and the key on *this* machine opens them. It does not show that the database loads, or that anyone could do it without this machine. I found no such proof for the source system's plain state archive or its daily memory copy.
 
-**Alert on failure — loudly.** The script already logs `FAILED` on non-zero exit. Wire that to a push notification so a failed backup reaches the operator the same way any other critical alert does (see the push-notification pattern in [Lessons Learned](11-lessons-learned.md)):
+So keep the manual drill as well: restore into a scratch folder, run the database's integrity check, count the entries, and ask the restored store a question whose answer you know. More on what counts as verified is in [Verification](17-verification.md).
 
-```bash
-# At the end of the backup script:
-if [[ $OVERALL -ne 0 ]]; then
-    curl -s -X POST https://your-push-endpoint/notify \
-        -d "title=BACKUP FAILED" \
-        -d "message=Agent backup exited $OVERALL — check backup.log" \
-        -d "priority=high" >/dev/null 2>&1 || true
-fi
-```
+### An Outside Reader for Each Backup
 
-Silent backup failure is the worst kind. The disk dies six weeks after the backup quietly stopped working, and you discover the gap only when you need the data. A failed backup must be as loud as a failed health check.
+A job that alerts only from inside itself cannot report that it never started, was killed by a shutdown, or hung. All three have happened. So a **separate** health job should read each backup's last success and warn when it is older than one period plus a margin. The source system has such a reader for three of its backups: the mirror, the state archive and the memory copy. For the mirror and the memory copy, no log, an unreadable log and a log with no success line are three different warnings, and a reader that printed nothing is a fourth. Treat a run that began and left no final line as a failure, because a killed job writes none.
+
+`backup-to-host.sh` writes the stamp such a reader needs. Give each of the other jobs its own. The reader and the reasons behind it are in [Monitoring you can believe](18-monitoring.md).
+
+**How you know it works:** stop the backup job for two days and wait for the complaint.
+
+### Alert on Failure, Loudly
+
+Silent backup failure is the worst kind. In the source system one job logged `FAILED` and exited non-zero for three nights with nobody told, because no alert had been wired to it. Send one alert per run, naming the legs that failed and those that worked.
+
+## Restore
+
+Write this down before you need it, and keep a copy where a person can read it with no agent running. **Overwriting live state from a backup is the operator's decision.** Restore into a scratch folder first, and ask before anything replaces a file in use.
+
+**Before you start, keep the backup jobs off,** on the new machine and on any survivor. A mirror run from a half-restored machine deletes the good copy.
+
+1. **Get the key, and the sign-ins for the cloud account and the git host,** from the place on the break-glass page.
+2. **Fetch the newest memory snapshot and state archive** into a scratch folder. If the peer host survived, copy its folders there instead; its `memory/` folder holds the dated snapshots. Decrypt what came from the cloud, run the integrity check, count the entries. If it fails, take the one before.
+3. **Clone the source** from the private remote. Take uncommitted work from the peer host if that survived.
+4. **Re-create the secrets** from the list of names. Issue new ones where you can. If a machine was stolen, replace them all.
+5. **Install the harness and sign in.** This needs a person.
+6. **Put back the settings and the job definitions,** with the jobs not yet loaded. Grant the operating system's permissions from your list. Compare the installed set with the export and account for each difference.
+7. **Test the guards,** including one you broke on purpose, and see the refusals. Then the instructions: a fresh session quotes the marker lines.
+8. **Test recall** with questions whose answers you know.
+9. **Start the scheduled jobs, one at a time.** The health job goes first. The backups go last, after the operator agrees that the restored state is the good one.
+10. **Tell the operator what is missing.**
+
+The gap is larger than people expect. With daily jobs you lose up to a day of memory and state if the last run worked, and more for each night that failed. Commits since the last push are gone unless the mirror has them. A weekly lane can lose a week.
+
+Loss of the engine, as opposed to the machine, is a different case, covered in [Break Glass](16-break-glass.md).
+
+**State of the evidence.** In one drill, a full encrypted archive from a second agent was decrypted, unpacked into a scratch folder and counted against the sender's record, and each of its databases passed an integrity check. That was done on the machine that owns the key, so it says nothing about losing it. The full procedure above has been assembled from its parts and has not been exercised from start to finish.
+
+## On another harness
+
+Little here depends on the harness, and that is deliberate.
+
+| Here, in Claude Code | What is needed underneath | How to test it |
+|---|---|---|
+| `CLAUDE.md`, rules, hooks, skills as the source tree | The instruction set and scripts are plain files in one repository | Clone it into an empty folder and list what is missing |
+| `~/.claude/settings.json` holds the hook registrations | You know where the engine keeps its user-level settings, and can export them | Export, then compare with the installed copy |
+| Transcripts under `~/.claude/projects/`, deleted after 30 days by default | You know where the raw record is and when the engine deletes it | Find last month's oldest session on disk and in the archive |
+| Auto memory notes, in the same folder | Anything the engine remembers by itself is found and backed up, or switched off | Search the engine's own folders for a fact it told you it saved |
+| Push during the session's shutdown routine | An OS-scheduled job does it, whatever the session does | Stop the engine for a night. The push still happens |
+| Cold-start hook that backfills a missed run | A script at boot or session start notices an old stamp | Make the stamp two days old and start the machine |
+
+The scheduler (launchd) is tied to the operating system and not to the engine. The test for the whole chapter: with the engine uninstalled, tonight's backups still run.
+
+See [the harness map](15-harness-map.md) for per-harness detail.
 
 ## Common Mistakes
 
-**Backing up the reproducible bulk.** Checkpoints, virtualenvs, caches, and `node_modules` are large and rebuildable. Including them turns a five-minute backup into an hour-long one, and on a RAM-constrained machine with `openrsync` it can OOM-kill the job before it copies anything. Exclude the bulk; back up the irreplaceable.
-
-**Letting secrets into the backup.** A mirror of an agent that handles API keys will copy those keys to the backup host and the cloud unless you exclude them. The backup exclude list is part of your secrets discipline, not separate from it.
-
-**Trusting `--delete` to protect you from yourself.** A mirror defends against disk failure, not against a bad write or an accidental `rm`. If the primary's memory store gets corrupted, the next sync corrupts the backup. Keep dated/versioned offsite snapshots so you can roll back in time.
-
-**One target instead of three.** A LAN-only backup dies with the building. A cloud-only backup is slow to restore a whole system from. And neither replaces git auto-push for the source tree — git gives you a revert surface, not just a recovery surface. Use all three: git for the code continuously, peer host for fast full recovery, cloud for the irreplaceable memory graph with point-in-time history.
-
-**Never testing a restore.** The most common failure mode is a backup that has been "working" for months but produces an unrestorable archive (wrong paths, a partial copy, an exclude that quietly dropped the actual data). Restore it on a schedule. Until you have read the data back successfully, you do not have a backup.
-
-**Silent failure.** A backup job that fails without alerting is worse than no backup, because it gives false confidence. `set -euo pipefail`, a `FAILED` log line, and a push notification on non-zero exit are the minimum. The operator should never learn the backup was broken by needing it.
+- **Keeping the key only on the machines the backup is for.** The offsite copy then dies with them.
+- **Backing up the files and not the wiring.** The restored agent looks complete and has no guards.
+- **Copying a live database.** Use its backup call.
+- **Backing up the reproducible bulk.** It hides growth, eats the time window, and can kill the job.
+- **Letting secrets in.** The exclude list says what you meant. Open the built archive and look.
+- **Trusting `--delete` to protect you from yourself.** Keep dated copies as well.
+- **One target instead of three.** A copy at home dies with the building. A cloud copy is slow to restore a whole system from. Git holds what you committed.
+- **Raising the size ceiling to stop the alert.**
+- **Alerting only from inside the job.** It cannot report that it never ran.
+- **No written restore.** You will be doing it on a bad day, possibly without the agent that knew how.
 
 ## Design Decisions and Trade-offs
 
 | Decision | Choice | Trade-off |
 |----------|--------|-----------|
-| What to back up | Irreplaceable state only | Faster, smaller, must trust git/lockfiles for the rest |
-| Source tree layer | Git auto-push, continuous | Free; also a revert surface; must exclude checkpoints from git |
-| Mirror vs. accumulate | `--delete` mirror to peer host | Clean and exact; no protection against bad writes |
-| Peer host vs. offsite | Both, different scopes | Three jobs to maintain; covers disk-death, site-loss, and bad commits |
-| Offsite scope | Encrypted state + memory | Small and cheap; full recovery still needs git + peer host |
-| Offsite encryption | GPG, key escrowed on both hosts | Either machine can decrypt; cloud sees only ciphertext |
-| Schedule | launchd + dedup guard | Misses runs during sleep; the guard prevents double-runs |
-| rsync flavor | GNU `rsync`, not `openrsync` | One install on each host; avoids the file-list RAM spike |
-| Space monitoring | Dedicated watchdog, threshold alerts only | Silent on success; loud only when action is needed |
-| Verification | Stats delta + quarterly restore | Manual discipline; the only thing that proves the backup works |
+| What to back up | Irreplaceable state, plus the wiring | Smaller and faster; you must trust git and lockfiles for the rest |
+| Source tree | Daily push, no force | Simple, and a revert surface; up to a day of commits at risk |
+| Peer host | `--delete` mirror | Clean and exact; no protection against bad writes |
+| Memory store | Own snapshot job, own retention | One more job; a refused big archive does not stop it |
+| Offsite | Dated, gated, encrypted, fetched back | More steps that can fail, and each needs its alert |
+| Encryption key | Copy in a third place, tried once | Another place to protect; without it the offsite copy is useless on the worst day |
+| Size gates | Ceiling and growth limit | A refused night now and then; bulk and private data get noticed |
+| Sensitive folders | Allow-list per destination | New files stay home until someone decides |
+| Transcripts | Append-only archive | It grows without limit, so the watchdog has to cover it |
+| Alerts | One per run, plus an outside reader | Two mechanisms; the second catches the job that never started |
 
-The throughline: a backup is not the rsync command, it is the *restore you have actually performed*. Optimize the strategy around the asset you cannot rebuild — the memory graph — encrypt everything that leaves the building, and make every failure loud. The source tree is already covered by git; let that layer be its own recovery surface and focus the backup jobs on what git doesn't hold.
+The throughline: a backup is not the rsync command, it is the *restore you have actually performed*. Build around the asset you cannot rebuild, keep the key somewhere the disaster cannot reach, and make each failure loud.

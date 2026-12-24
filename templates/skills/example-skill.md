@@ -7,6 +7,9 @@ not a prose summary — the agent uses it to decide when to load the full file."
 
 # Domain Name -- Knowledge & Reference
 
+<!-- Claude Code mechanism: skill frontmatter. The description stays in context; the body loads
+     only when the skill is used. -->
+
 One paragraph: what this domain is, the operator's expertise level,
 and how the agent should communicate here (peer-level, protective,
 collaborative, etc.).

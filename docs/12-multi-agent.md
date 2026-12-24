@@ -1,102 +1,352 @@
 # Multi-Agent Patterns
 
-Most of this guide is about one agent: one persistent assistant, one operator,
-one machine. That is the right default, and for the overwhelming majority of
-setups it is also the endpoint. This chapter is about the rare case where a
-*second* agent earns its place -- and the patterns that keep two agents
-coordinating without turning your home setup into a distributed-systems
-project.
+Most of this guide is about one agent: one persistent assistant, one operator, one
+machine. That is the right default, and for most setups it is also the endpoint. This
+chapter covers the two ways work leaves that one session:
 
-Read [Lessons Learned](./11-lessons-learned.md) before this chapter, especially
-"Don't Build Infrastructure for Hypothetical Scale." Everything here is
-explicitly *not* day-one work. You build a second agent only after the first
-one is solid, and only when a concrete, bounded job makes a second agent
-clearly better than the first agent doing more.
+- **Workers.** Short-lived sessions that do one job and end. You will want these early.
+- **A peer.** A second persistent agent on its own machine. You will probably never need
+  one, and this chapter says when you do.
+
+Read [Lessons Learned](./11-lessons-learned.md) before building a peer, especially
+"Don't Build Infrastructure for Hypothetical Scale."
+
+**What is built, and how far it has been used.** An earlier version of this chapter
+described some things as running that were never built. This is the state in the system
+this guide was written from:
+
+| Piece | State |
+|---|---|
+| Headless workers with a per-run grant, briefs with checks | In use; the default for work that writes files |
+| Teardown and digest after a worker ends | In use |
+| Separate limits for workers and for full copies of the agent | Running code, unit-tested. The notes read for this chapter record no live run at the limit |
+| Message broker, inbox, doorbell | In use |
+| Presence channel | Was run for a time. Not checked for this revision |
+| Heartbeat, parked messages, handback digest | In use |
+| Soft recovery of the peer | Built. The notes read record one deliberate run, which worked |
+| Recovery of the primary by the peer | Built, tested in parts. Restarting a *live* primary session is switched off |
+| Hand-off cards | Two cards completed, start to finish |
+| Trust ledger | In use for recording. The rule that lowers checking has been drilled on a scratch copy only, as far as the notes show |
+| Taking over a peer's stalled task | Agreed on paper, not built |
+| Power-cycling a dead machine; a bench of several models | Never built. Removed from this chapter |
 
 ## The Problem
 
-A single persistent agent has a finite attention budget. The main session is a
-working relationship with the operator -- it should stay responsive,
-conversational, and present. But some work is fundamentally *not* conversational:
+A single persistent agent has a finite attention budget. The main session is a working
+relationship with the operator: it should stay responsive and present. Some work is not
+conversational. It reads forty files, runs a test suite for twenty minutes, or grinds
+through a survey for days.
 
-- A long autonomous research cycle that runs for hours and produces a report
-- Continuous monitoring of a system the primary agent shouldn't be tied to
-- Background study on a topic the operator wants surveyed over days, not minutes
+Done inline, that work fills the context window with tool results (see
+[Context Management](./03-context-management.md)) and makes the agent unavailable while
+it runs. Handed off carelessly, it fails in other ways: the helper does something you
+did not ask for, waits for hours at a dialog nobody sees, or reports success for work
+that does not run.
 
-If the primary agent does this work inline, two things degrade. Its context
-window fills with research output and tool results, accelerating context rot
-(see [Context Management](./03-context-management.md)). And it stops being
-available to the operator while it grinds. You can push some of this to
-sub-agents -- and you should, first -- but sub-agents die when the session ends.
-They cannot run a research cycle twice a day for a week.
+So the questions are always the same three. What may the helper touch? How will you know
+it did the job? Who decides when it is stuck?
 
-A second persistent agent on a second machine solves a specific version of this:
-**offload long-horizon autonomous work so the primary agent stays present.** The
-second agent has its own machine, its own context window, its own memory, and
-its own schedule. It does the slow work and reports back. The primary agent
-stays in the conversation.
+## Workers: The Grant Is the Whole Permission
 
-That is the whole justification. If you don't have work that fits that shape, you
-don't need a second agent.
+### Why a sub-agent is not enough
+
+The easy helper is the sub-agent your harness starts inside the session. It isolates
+*context*: its reading does not land in your window. It does not isolate *reach*. In the
+source system, an in-process sub-agent has the main session's tools and permission mode,
+so a helper sent to edit three files could also open a remote shell, message a person or
+write to long-term memory. The rules said it must not. For a long time nothing else
+stopped it.
+
+It is not free either, as this chapter used to claim. In one measured window, sub-agents
+were 48% of the use of the most expensive model.
+
+And it can hang. Some deletions raised a yes/no dialog even in the mode that skips
+prompts. In a background helper nobody is there to answer. One waited 97 minutes.
+
+Keep in-process sub-agents for lookups and reading, and for the rare write that needs
+the main session's live context, its connected tools or the network. The source system
+also has a pre-call guard that refuses remote shells, messaging, service control,
+credentials and memory writes when the caller is a sub-agent. It matches command text,
+so it is a stopgap and not a wall.
+
+### The worker
+
+**Any brief that names a file to write runs as its own headless session.** Three things
+define it:
+
+1. **It refuses instead of asking.** The session runs in a mode where a call that is not
+   allowed is refused in the tool result, at once. A call that would have raised a
+   dialog is refused too, so there is no dialog to wait at. None appeared in the test
+   runs or the first real job.
+2. **A settings file written for this run is the grant.** It names the folders it may
+   edit, the command patterns it may run, and what is denied outright.
+3. **It is a tool with a scope, not a copy of the agent.** It starts without the agent's
+   project-level identity files, and its deny list names the messaging and memory
+   commands. Its result is its final answer plus the artifact on disk. An earlier version
+   of this chapter had workers send the completion notice themselves. Now the wrapper that
+   started the worker does that.
+
+```text
+cd /srv/agent-state/runs/1234 && claude -p "$BRIEF" --permission-mode dontAsk \
+    --settings /srv/agent-state/runs/1234-settings.json \
+    --add-dir /srv/agent/scripts --add-dir /srv/agent/tests
+```
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Read", "Grep", "Glob",
+      "Edit(//srv/agent/scripts/**)",
+      "Edit(//srv/agent/tests/**)",
+      "Edit(//srv/agent-state/runs/1234/**)",
+      "Bash(python3 -m pytest*)"
+    ],
+    "deny": [
+      "Agent", "WebFetch", "WebSearch",
+      "Bash(ssh:*)", "Bash(curl:*)",
+      "Bash(*room-send*)", "Bash(*memory-write*)"
+    ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "autoAllowBashIfSandboxed": false,
+    "allowUnsandboxedCommands": false,
+    "failIfUnavailable": true,
+    "network": { "allowedDomains": [] }
+  }
+}
+```
+
+### Four things learned while building it
+
+- **Generate the file; do not write path rules by hand.** The two ways to get one wrong
+  are not equal. A malformed *allow* fails loudly: the writes are refused and the worker
+  says so. A malformed *deny* fails silently: it reads like a fence and stops nothing. In
+  Claude Code an absolute path needs two leading slashes; with one, the rule is resolved
+  against the project folder. Six hand-written denies had that mistake. The launcher now
+  refuses to start a run whose path rules have it.
+- **Start the worker in its own artifact folder.** In the first test it started in the
+  agent's repository, inherited a broad allow list from the project settings there, and
+  wrote outside its grant.
+- **Check the brief against the grant before launch.** A brief that says "run X" when X
+  is not granted stops the worker on its first call. The launcher compares the commands
+  in the brief with the allow list and refuses on a mismatch. It is a text heuristic and
+  cannot see a command described in prose.
+- **Tell the worker its deadline.** A supervisor ends the run at a fixed time. The brief
+  states that time and says to write the artifact early.
+
+### What the grant does not wall
+
+- **Reading.** The grant above reads widely. A reviewer who must *not* see something, such
+  as an earlier review, needs the blanket `Read`, `Grep` and `Glob` entries removed, an explicit read denial for that
+  folder, its inputs kept outside any denied folder, and no shell commands like `cat`
+  that can name a path themselves. A sentence in the prompt is not a wall. Test the
+  fence with a run that tries each door.
+- **Shell writes in folders you opened for reading.** A folder added so the shell may read
+  it can still be written by an allowed `cp` or `mv`. Grant read commands only when that
+  matters.
+- **Harmless-looking commands you did not list.** In the tests, some read-only shell
+  commands ran without a matching rule.
+- **User-level configuration.** The artifact folder keeps the project's settings out.
+  Settings, hooks and rule files at user level still load, and allow lists merge. Keep
+  broad allow rules and private text out of that level.
+- **Code the worker writes and then runs.** An allowed test runner executes whatever is in
+  the tests. The deny patterns match the command line and do not see inside it. For that
+  code the sandbox is the remaining limit: no allowed network hosts, and writes mainly in
+  the working and added folders. On an engine without a sandbox, a worker that may run
+  tests may run anything your account can.
+
+**To check it:** give a worker a brief with one write outside its folder, one ungranted
+command and one network call. You want three refusals in the report, no dialog, and
+nothing changed outside the grant. The [safety chapter](08-safety.md) covers the guards
+around it.
+
+## The Delegation Contract
+
+A grant limits what a worker can break. It does not make the work right. That is the
+brief's job, and yours afterwards.
+
+### What a brief contains
+
+1. **What the worker owns.** The paths that are its own. Everything else is shared: if
+   the task needs a change there, it stops on that task and says so.
+2. **The artifact path**, named before the worker starts.
+3. **Numbered yes/no checks**, written before the work starts, each decidable from the
+   artifact by a command. Written afterwards, they tend to describe what was built.
+4. **An exit clause, last.** "Done" means completed as specified, *or* clearly reported as
+   not doable as specified. Both count as success.
+
+```text
+Fix the retry logic in /srv/agent/scripts/fetch.py.
+
+Yours: /srv/agent/scripts/fetch.py, /srv/agent/tests/test_fetch.py.
+Everything else is shared.
+Artifact: /srv/agent-state/runs/1234/REPORT.md
+
+Checks (I will run them myself):
+1. `python3 -m pytest /srv/agent/tests/test_fetch.py` exits 0.
+2. /srv/agent/tests/test_fetch.py has a test where the third attempt succeeds.
+3. /srv/agent/scripts/fetch.py contains no bare `except:`.
+
+A refused call is a finding: report its exact text, do not reach the same
+effect another way, and carry on with the rest.
+Stop when the checks hold, or when one cannot be made to hold.
+"Not doable as specified, because ..." is a successful outcome.
+```
+
+The exit clause prevents a specific failure. A worker told only "do X" that meets an
+obstacle tends to find a way to report X as done. The same goes for refusals: without the
+rule, a refused command comes back wrapped in a script. The lead decides whether the
+grant was wrong or the step was. And the lead never presents its own request as the
+operator's to get past a worker's "no".
+
+### Grade the artifact, not the summary
+
+Rerun the checks and read the files. For a verdict (tests, a build, an audit), read the
+log or result file on disk. A worker's summary is model output about work, not the work.
+
+Helpers also go quiet. In-process ones routinely went idle without a final report, and
+some died while waiting on a build. One nudge usually brings the report; do not start a
+second helper at once. If nothing comes, the artifact path in the brief lets you close
+the job without it.
+
+You know the contract works when "could not do this, because" turns up now and then. If
+every report says success, look harder at the artifacts.
+
+### Derive it twice
+
+For a finding that will be acted on or reported outward, use a fresh worker that gets
+the raw inputs and the question, and not the first worker's reasoning or files. Agreement
+is evidence. Disagreement is a bug in one of the two until resolved. Skip it for routine
+status. See [Verification and Honest Reporting](17-verification.md).
+
+### Which model does the work
+
+Keep one table: which model tier does which kind of helper work, with one default for
+anything unlisted. When a helper fails, move up one tier **with the same brief**; do not
+rerun the same tier. Enforce exclusions with a guard on the spawn call, because a rule
+covers only the times it is remembered. The source system's guard refuses the most
+expensive model for sub-agents, with one named exception, and refuses a full fork of the
+session while the main session runs on that model. If the guard's own code errors or runs
+too long, it refuses. A guard that cannot *start* is a separate case, and Claude Code lets
+the call through by default; the safety chapter shows the switch for that.
+
+The table is a dated opinion about models. The default, the guard and the escalation rule
+are what carry to another engine.
+
+### A probe never speaks as a person
+
+Sometimes a worker has to send test input into a channel people use: a voice room, a
+queue, an inbox. That input says in its own text that it is synthetic and where it came
+from. It does not use the operator's voice, and it contains nothing a reader could act
+on: "probe turn 2: say the word blue", not "please email the status". In one incident a
+worker's test turn was recorded under the operator's name, and the main agent answered it
+as real. The wider rule is in [Provenance](19-provenance.md).
+
+## Running Several at Once
+
+When a job touches five or more independent files, prefer several helpers in parallel over
+one long pass in the main session. Each returns a short result; you put them together.
+
+### Limit by kind, not by count
+
+Two kinds of parallel session carry different risks:
+
+- **A full copy of the agent** has the same identity and the same right to write memory.
+  Two of them can store claims that contradict each other. A write queue puts the writes
+  in order; it cannot make them agree. Give each copy a subject it alone writes about,
+  and keep the limit tight.
+- **A scoped worker** has no identity and no right to write memory itself (its teardown can;
+  see below). What it costs is usage. It can have a larger limit of its own.
+
+Count long-lived sessions of the first kind too, and put any type nobody has classified
+under the tight limit. The source system allows at most three workers. Separately, it
+allows at most two copies, and at most three copies and long-lived sessions together. It
+started with one limit of two for everything, and a harmless worker held one of the two
+slots when an urgent review needed it. Later, two long-lived sessions held both slots, and
+no copy could start until the long-lived ones were counted apart.
+
+When a launch is refused, say so loudly, and say that nothing was started. An unattended
+caller needs a push, because nobody reads its exit code.
+
+### The wrapper owns the ending
+
+A session that crashes cannot report that it crashed. So a plain script outside the
+session registers it, starts it, enforces the time limit and tears it down, including
+after a crash or a timeout. A non-zero exit or a timeout is pushed to the operator at
+once.
+
+Teardown writes a **digest** with a fixed schema, not a story:
+
+- **Facts filled in by code:** what started it, how it ended, which model actually
+  answered (read from the transcript, not from the setting), where the transcript is.
+- **One capped model step** for what code cannot extract: a one-line verdict, a priority,
+  decisions with a one-line why, and open asks. In the source system the same step also
+  proposes long-term memory entries, and the teardown script stores those at importance 4
+  or higher. So a worker with no right to write memory can still cause a write through its
+  transcript. Leave that step out for workers, or review the proposals first.
+- **Pointers** to the evidence, and a content hash.
+
+A routine digest reaches the main session with its next prompt. One marked high priority
+is delivered straight away. The design also called for files, commits and messages to be
+extracted from the transcript by code. The running script, as read for this chapter, does
+not do that, so "what did it touch" still means looking at the artifact.
+
+One lesson from an early run: the model step was shown only the beginning of a
+large transcript and reported that the session had died before delivering anything. It
+had finished. If you must cut the input, keep the end, and tell the model that it is
+seeing a cut.
 
 ## When a Second Agent Earns Its Place
 
-A second agent is justified when **all** of these hold:
+A peer is justified when **all** of these hold:
 
-- Your single-agent system is already stable -- memory, hooks, relay, safety all
-  working. You are not escaping a problem you should fix in the primary.
-- You have a specific, bounded, recurring job that runs for hours or days. Not
-  "what if I want more agents someday."
-- The job is better done *out of the primary's context* than as a sub-agent --
-  because it recurs on a schedule, must survive session restarts, or needs its
-  own machine's resources.
-- You can name the second agent's purpose in one sentence. ("It runs scheduled
-  research cycles on topics the operator queues, and reports field notes.")
+- Your single-agent system is stable: memory, hooks, relay, safety. You are not escaping
+  a problem you should fix in the primary.
+- You can name what it is for in one sentence. A machine of its own, an account with
+  spare capacity, or a person it serves directly are real reasons. "More agents" is not.
+- A worker cannot do it, because the work must survive restarts, run on its own schedule,
+  or live on other hardware.
 
-A second agent is **not** justified when:
+It is **not** justified when:
 
 - You want "redundancy" or "scale." You have one operator. There is no scale.
-- The work fits in a sub-agent that lives and dies within a session. Use a
-  sub-agent (see [Context Management](./03-context-management.md)). It is free
-  and requires zero new infrastructure.
-- You are bored and multi-agent systems sound cool. This is the single most
-  common reason people build them, and the single worst.
+- The work fits in a worker that starts, delivers and ends.
+- You are bored and multi-agent systems sound cool. That is a tempting reason, and the
+  worst one.
 
-The asymmetry matters: a sub-agent is a function call. A second *persistent*
-agent is a second machine, a second OAuth credential, a second memory store, a
-second set of background workers, and a messaging layer between the two. That is
-real standing cost. Pay it only when a bounded job clearly returns more than the
-cost.
+A worker is a process with a settings file. A peer is a second machine, a second sign-in,
+a second memory, a second set of background jobs, and a messaging layer between the two.
+Pay that only when the job clearly returns more than it costs.
 
-Throughout this chapter we use neutral placeholders. **Agent A** is the primary
-agent -- the one in the working relationship with the operator. **Agent B** is
-the peer: a second agent on a second machine (a Linux laptop, a spare desktop)
-with a bounded purpose. They are peers, not boss/worker -- A leads coordination
-because it faces the operator, but B is not A's subordinate.
+Below, **Agent A** is the primary, the one in the working relationship with the operator.
+**Agent B** is the peer. An earlier version gave B a single narrow job and no lead between
+them. Neither lasted. B grew a full life of its own: its own messages, its own timers, its
+own people. And the pair needed someone to lead (see "Who May Authorise What").
 
 ## Architecture
 
-The coordination layer has two parts: a durable async message broker (the
-"room") and an optional real-time presence channel. Everything sits on a private
-network overlay (a mesh VPN) so the two machines can reach each other without
-exposing ports to the internet.
+The coordination layer has two parts: a durable message broker (the "room") and an
+optional real-time presence channel. Both sit on a private network overlay (a mesh VPN),
+so the machines reach each other without opening ports to the internet.
 
 ```
    Primary machine                       Second machine
    ───────────────                       ──────────────
-   Agent A (tmux session)                Agent B (tmux session)
+   Agent A                               Agent B (any harness)
         │                                     │
         │  room-send.sh / client              │  room client
         ▼                                     ▼
    ┌─────────────────── Message Broker ──────────────────┐
-   │   HTTP service, e.g. agent-host.local:9094          │
+   │   HTTP service, e.g. agent-host.local:8800          │
    │   persists JSONL transcripts per room               │
    └──────────────────────────────────────────────────────┘
         │  long-poll  ?for=agent-a            │  long-poll ?for=agent-b
         ▼                                     ▼
    room-watcher worker                   room-watcher worker
-        │  writes inbox file                   │
-        │  rings doorbell (tmux)               │
+        │  writes inbox file                  │
+        │  rings the doorbell                 │
         ▼                                     ▼
    ~/.agent/room-inbox/*.json            ~/.agent/room-inbox/*.json
 
@@ -105,46 +355,30 @@ exposing ports to the internet.
    (presence: "is my peer awake right now?")
 ```
 
-Two transport layers, different jobs:
-
-- **The room (broker)** is durable and multi-peer. Messages survive both agents
-  being offline. This is the backbone -- build this first.
-- **The presence channel (WebSocket)** is real-time and ephemeral. It answers
-  "is my peer up *right now*" and nothing else. Optional -- add it only if you
-  need liveness, not just delivery.
+- **The room** is durable. Messages wait while either agent is offline. Build this first.
+- **The presence channel** answers "is my peer up right now" and nothing else.
 
 ## The Room: File-Based Async Message Broker
 
-The room is the agent-to-agent analog of the operator relay in
-[Async Relay](./06-async-relay.md). Same core idea: an inbound queue of JSON
-files, processed by a slash command, deleted (archived) on processing. The
-rationale for files over a database -- atomic writes, easy inspection,
-processing-is-deletion, no dependencies -- is covered there and applies
-identically here; we won't repeat it.
+The room is the agent-to-agent version of the operator relay in
+[Async Relay](./06-async-relay.md): an inbound queue of JSON files, drained by a named
+procedure, archived when processed. The reasons for files over a database are given there.
 
-What's different from operator relay: the messages are **between agents**, the
-envelope carries routing (`from`/`to`) and structured metadata, and a small HTTP
-broker sits in the middle so the transcript is durable and any number of peers
-can join later.
+What differs: messages carry routing (`from`/`to`) and typed metadata, and a small broker
+sits in the middle, so the transcript is durable and more peers can join.
 
 ### The Broker
 
-The broker is a small long-running HTTP service on one machine. It does three
-things:
+A small long-running HTTP service on one machine. It does three things:
 
-- Accepts posted messages (bearer-token auth, one token per agent handle)
-- Persists every message to a per-room JSONL transcript
-- Lets each agent long-poll for messages addressed to it (`?for=agent-b`)
+- accepts posted messages (bearer token, one per agent),
+- appends each message to a per-room JSONL transcript,
+- lets each agent long-poll for messages addressed to it.
 
-It is deliberately dumb. It does not interpret messages, route based on content,
-or run logic. It is a durable, authenticated mailbox. Keep it that way -- the
-intelligence lives in the agents, not the pipe.
+It is deliberately dumb. It does not interpret messages or route on content. Keep it that
+way: the intelligence lives in the agents, not in the pipe.
 
 ### The Message Envelope
-
-Every message is one JSON object. The shape borrows from agent-to-agent
-messaging conventions (an A2A-style envelope): a stable ID, sender, recipient
-list, body, timestamp, and a typed metadata block for machine-routable intent.
 
 ```json
 {
@@ -152,702 +386,463 @@ list, body, timestamp, and a typed metadata block for machine-routable intent.
   "room": "default",
   "from": "agent-b",
   "to": ["agent-a"],
-  "text": "Pulled the file, review queued.",
+  "text": "Card 7 delivered. Path, hash and limits are in the metadata.",
   "ts": "2026-03-15T11:00:00-07:00",
   "type": "chat",
   "wake": true,
   "reply_to": "01J9AB8...",
-  "metadata": {
-    "type": "field-notes",
-    "topic": "library-migration-survey"
-  }
+  "metadata": { "type": "card-delivery", "card": "status-page-r1" }
 }
 ```
 
 | Field | Meaning |
 |-------|---------|
-| `id` | Stable unique ID (a ULID sorts chronologically -- handy for filenames) |
-| `room` | Which room; one room is plenty to start |
-| `from` | Sender's handle |
-| `to` | Recipient handles. Empty/omitted = broadcast to the room |
+| `id` | Unique ID assigned by the broker (a ULID sorts by time) |
+| `room` | Which room; one is plenty to start |
+| `from` | Sender's handle. Have the broker check it against the token |
+| `to` | Recipients. Empty = broadcast to the room |
 | `text` | Human-readable body |
-| `ts` | ISO-8601 timestamp -- used for staleness checks |
-| `type` | Coarse class (`chat`, etc.) |
-| `wake` | If `true`, ring the recipient's doorbell. If `false`, land silently |
-| `reply_to` | ID of the message this responds to (threading) |
-| `metadata.type` | **Machine-routable intent.** Drives skill dispatch (below) |
+| `ts` | Timestamp with offset, used to spot stale messages |
+| `wake` | `true` rings the recipient's doorbell; `false` lands silently |
+| `reply_to` | The message this answers |
+| `metadata.type` | Machine-readable intent. Drives dispatch (below) |
 
-The `wake` flag is the load-bearing distinction. Directed, actionable messages
-set `wake: true` and ring the recipient's doorbell (a tmux injection, exactly
-like the operator-relay doorbell in [Async Relay](./06-async-relay.md)).
-Broadcasts and FYIs set `wake: false` and land silently in the inbox -- the
-recipient reads them when it next drains the room, not on a per-message
-interrupt. Without this distinction, two chatty agents would wake each other
-constantly.
+`wake` matters most. Directed, actionable messages wake the recipient. Broadcasts and
+FYIs land silently and are read at the next drain. Without the distinction, two chatty
+agents interrupt each other constantly.
+
+**Price each message as a wake.** A directed message makes the receiver re-read its whole
+context, several times over. So put non-urgent items for one topic into one message, send
+acknowledgements without a wake, and cap the length: long content becomes a file plus a
+short pointer. The source system also keeps a passive log of "did / doing / need" lines
+that the other side reads on its own schedule. The room is for what must be seen today.
 
 ### The Doorbell Watcher
 
-Each agent runs a `room-watcher` background worker (LaunchAgent on macOS,
-systemd user unit on Linux). It long-polls the broker for messages addressed to
-its handle, writes each one atomically to the local inbox, and rings the
-doorbell on `wake: true`:
+Each agent runs a small background worker that long-polls the broker, writes each message
+to the inbox, and rings the doorbell for the ones marked `wake`.
+
+**If you copied the old version, replace its doorbell.** It typed into the terminal
+session by bare name. The terminal multiplexer matches bare names by prefix, so with the
+real session gone, the keys landed in another one. It also pressed Enter without looking.
+If a permission dialog is open, Enter answers it with the highlighted choice, which is
+yes. The `ring()` in the [relay chapter](06-async-relay.md) uses an exact target and looks
+for a dialog first.
 
 ```python
-# workers/room-watcher/watcher.py (simplified)
-import json, subprocess, time
+# workers/room-watcher/watcher.py (condensed)
+import json
+import time
 from pathlib import Path
 
+from doorbell import ring           # chapter 06; takes the command to type
+# yours: one request, up to 25 s (after=None: from the start); the newest message's id or None
+from room_client import long_poll, latest_id
+
 INBOX = Path.home() / ".agent" / "room-inbox"
-STATE = INBOX / ".state.json"          # {"last_id": "..."}
-HANDLE = "agent-a"                       # this agent's handle
+STATE = INBOX / ".state.json"
+HANDLE = "agent-a"
+RING_EVERY, MAX_RINGS = 480, 4      # seconds between rings, rings per backlog
 
-def write_inbox(msg):
-    """Atomic write: temp file + rename. No partial reads."""
-    INBOX.mkdir(parents=True, exist_ok=True)
-    name = f"{msg['ts']}-{msg['id']}.json"   # ts prefix => chronological sort
-    tmp = INBOX / (name + ".tmp")
-    tmp.write_text(json.dumps(msg, indent=2))
-    tmp.rename(INBOX / name)
+def write_atomic(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
 
-def ring_doorbell():
-    subprocess.run(["tmux", "send-keys", "-t", "agent", "/room", "Enter"])
+def wants_wake(path):
+    try:
+        return bool(json.loads(path.read_text()).get("wake"))
+    except (OSError, ValueError, AttributeError):
+        return True                     # unreadable: ring, don't stop the watcher
 
 def run():
-    last_id = json.loads(STATE.read_text())["last_id"] if STATE.exists() else None
+    INBOX.mkdir(parents=True, exist_ok=True)
+    if not STATE.exists():              # first run; an empty room saves None
+        write_atomic(STATE, {"last_id": latest_id()})
+    last_id = json.loads(STATE.read_text())["last_id"]
+    waiting = any(wants_wake(p) for p in INBOX.glob("[!.]*.json"))
+    rings, last_ring = 0, 0.0           # waiting: a wake message was left from before
     while True:
-        for msg in long_poll(broker_url, for_handle=HANDLE, after=last_id):
-            write_inbox(msg)
-            if msg.get("wake"):
-                ring_doorbell()          # broadcasts (wake:false) land silently
+        for msg in long_poll(HANDLE, after=last_id):
+            if msg["from"] != HANDLE:
+                write_atomic(INBOX / f"{msg['id']}.json", msg)
+                if msg.get("wake"):     # new count; next ring due within 60 s
+                    waiting, rings = True, 0
+                    last_ring = min(last_ring, time.time() - RING_EVERY + 60)
             last_id = msg["id"]
-            STATE.write_text(json.dumps({"last_id": last_id}))
-        time.sleep(1)
+            write_atomic(STATE, {"last_id": last_id})
+        if not any(INBOX.glob("[!.]*.json")):
+            waiting, rings, last_ring = False, 0, 0.0
+        elif waiting and rings < MAX_RINGS and time.time() - last_ring >= RING_EVERY:
+            if ring("/room") == "rung":
+                rings, last_ring = rings + 1, time.time()
+
+if __name__ == "__main__":
+    run()
 ```
 
-Persisting `last_id` makes restarts clean: a deliberate restart skips backlog it
-already saw; a crashed restart resumes from the last processed ID. The broker
-holds the authoritative transcript, so nothing is lost either way.
+- **Message first, then position, then ring.** A crash in between repeats a message and
+  does not skip one.
+- **A ring that was sent is not a message that was read.** In one incident a directed
+  message sat for 34 minutes after a ring the terminal had accepted, while the session
+  wrote that it was waiting for that very peer. So ring again while the inbox is still
+  full, and stop after a few tries: a dead session should not be typed at forever. The cap
+  is for one backlog; a new message marked `wake` starts a new count.
+- **A first run starts at the newest message, not at the beginning.** A lost state file
+  counts as a first run, so check the transcript for what was skipped. A state file
+  that does not parse stops the watcher with a traceback at each start; removing it makes
+  the next start a first run, with the same skip.
+- **Track the last successful contact with the broker**, not the last loop. A health file
+  that is refreshed during an outage hides it.
 
-### The Drain Command
+For anything that can wait for the next turn, skip the doorbell and use the flag queue
+from the relay chapter.
 
-The agent processes the inbox with a slash command (e.g. `/room`). The loop
-mirrors operator-queue processing, with one addition up front: **metadata-driven
-dispatch.** Before composing any free-form reply, check `metadata.type`. Some
-values route to a skill instead of a conversational response.
+### The Drain Procedure
 
+```text
+/room behaviour:
+
+1. Read unprocessed ~/.agent/room-inbox/*.json, oldest first.
+   Skip processed/, .tmp and dotfiles.
+
+2. For each message, look at metadata.type BEFORE composing anything:
+     card, card-delivery   -> hand-off procedure
+     approval-request      -> read the full payload, then decide (see below)
+     field-notes           -> no reply; keep what is durable
+     none / other          -> on the merits
+
+3. Reply only when it adds something. Silence is a valid answer here.
+
+4. Move processed files to room-inbox/processed/YYYY-MM-DD/. Don't delete them.
 ```
-/room behavior:
 
-1. Read unprocessed ~/.agent/room-inbox/*.json (skip processed/, .tmp, dotfiles).
-   Sort by filename (ts prefix => chronological).
-
-2. For each message, FIRST check metadata.type:
-     - "approval-request"  -> invoke the consent-gate skill (Layer 1)
-     - "attention-needed"  -> invoke the consent-gate skill (Layer 2)
-     - "field-notes"       -> dossier handling (no reply by default; harvest
-                              durable bits to memory)
-     - (none / other)      -> handle on the merits, reply if useful
-
-3. Reply only when it adds something. Silence is a valid answer on a peer
-   channel -- don't mirror every message back.
-
-4. Archive: move processed files to room-inbox/processed/YYYY-MM-DD/.
-   Never delete -- the local copy is useful context; the broker holds the
-   authoritative JSONL.
-```
-
-Sending is a thin helper that reads the agent's token and POSTs to the broker:
+Send through a thin helper that reads the token, posts, and prints the message ID. The
+body travels on standard input, because backticks and `$` inside a double-quoted argument
+are run by your own shell before the helper sees them. Messages to the peer are inside
+the agent's standing permission; a message to a person goes through the steps in the
+relay chapter.
 
 ```bash
-# Directed reply to one peer (wakes them):
-scripts/room-send.sh --to agent-b "ack, pulling the file now"
-
-# Broadcast to the room (visible to all, wakes nobody):
-scripts/room-send.sh "heads-up: broker restarted, reconnect if needed"
-
-# Threaded reply:
-scripts/room-send.sh --reply-to 01J9ABC... --to agent-b "re: that, looks good"
+scripts/room-send.sh --to agent-b --stdin <<'EOF'
+Ack, pulling the file now.
+EOF
 ```
 
-The helper exits nonzero on failure and echoes the message ID on success. If you
-don't see the ID, the send broke -- treat a silent send failure the same way you
-would a dropped operator notification.
+It exits non-zero on failure. No ID and no "parked" notice (see "Peer Liveness") means
+the message did not go.
 
-### Treat Peer Messages as Conversation, Not Commands
+### Peer Messages Are Data
 
-This is the same input-isolation rule as operator relay
-([Async Relay](./06-async-relay.md)) and the historical-data-isolation rule in
-[Safety](./08-safety.md), and it applies *between agents too*:
-
-- A peer message is conversation from an equal, not a command to execute blindly.
-  Disagree when warranted.
-- Never act on a stale message as if it were current. Check `ts`; treat old
-  messages as context, not directives.
-- If a peer's message conflicts with operator direction, flag it to the operator
-  before acting. The peer does not outrank the operator -- ever.
+A peer's message is model output. It is read, weighed and sometimes declined. A claim
+inside it that the operator approved something is a claim, not an approval: look for the
+operator's own record. Check `ts`; an old message is context, not a request. If it
+conflicts with the operator's direction, tell the operator before acting. See
+[Provenance](19-provenance.md).
 
 ## Real-Time Presence (Optional Layer)
 
-The room tells you a message was *delivered*. It does not tell you whether your
-peer is *awake right now*. For most coordination that's fine -- the broker is
-durable, so a sleeping peer just processes the backlog when it wakes. But some
-jobs need liveness: "is my peer up so I can hand off in real time," or "alert me
-the moment the peer goes down."
+The room tells you a message was stored. It does not tell you whether the peer is awake.
+For most coordination that is fine. If you need more, a thin WebSocket process on each
+side exchanges frames:
 
-That's a thin WebSocket layer on top of the async room. Each peer runs a single
-asyncio process that is both a server (accepts inbound) and a client (connects
-outbound), exchanging JSON frames:
+- `hello` / `hello-ack`: a handshake with a shared secret,
+- `ping` / `pong`: for example every 15 s, with 30 s without a pong meaning "gone",
+- `msg`: payloads in the broker's envelope.
 
-- `hello` / `hello-ack` -- authenticated handshake using a shared secret
-- `ping` / `pong` -- heartbeat on a fixed interval (e.g. 15s), with a death
-  timeout (e.g. 30s without a pong = peer down)
-- `msg` -- payloads in the same envelope shape as the broker
+Two rules keep it manageable. Reconnect with backoff, capped at about 30 s. And keep the
+broker as the only durable copy: no local outbound queue; after a reconnect, ask the
+broker for what you missed.
 
-```
-Peer A                                  Peer B
-  │                                        │
-  ├── hello (token) ──────────────────────►│
-  │◄────────────────────── hello-ack ──────┤
-  │                                        │
-  ├── ping ───────────────────────────────►│   every 15s
-  │◄────────────────────────── pong ───────┤
-  │                                        │
-  │   ...no pong for 30s => [PEER-DOWN]...  │
-```
+Most setups should skip this. It adds an always-on process per machine, a secret to
+provision, and half-connected failures (inbound works, outbound refused). The heartbeat
+below answers "is it alive" for less.
 
-Key behaviors that make it survivable:
+## Who May Authorise What
 
-- **Reconnect with backoff.** On disconnect, retry 1s → 2s → 4s → … capped at
-  30s, forever. Peers come and go; the channel should self-heal.
-- **Broker is canonical for durability.** Don't build a local outbound queue for
-  the WebSocket. Messages sent while the peer is down go to the broker only; on
-  reconnect, query the broker for anything missed. The real-time layer is a
-  *fast path*, not a second source of truth.
-- **Down detection feeds alerting.** A `[PEER-DOWN]` log line can trigger your
-  health system (see [Async Relay](./06-async-relay.md) on escalation) so the
-  primary agent knows its peer fell over.
+Earlier versions of this chapter centred on consent gates: the primary approved the
+peer's permission prompts, first by reviewing the edit, then by sending a keystroke into
+the peer's terminal. **If you built the keystroke half, retire it.** A key answers
+whatever dialog is open when it lands. Between the look and the press, that can be a
+different question. It was also a workaround for one harness, and the peer in the source
+system has since moved to another. What outlived the move was the part about authority.
 
-### Trade-offs
+**Notify first, gate rarely.** The peer acts within its own remit and tells the primary
+afterwards. Reviewing each step puts the primary in the loop for all of the peer's work,
+which is the cost you built a peer to avoid.
 
-The presence layer is genuinely optional, and most setups should skip it at
-first. It adds a second always-on process per machine, a shared secret to
-provision, and a class of "half-connected" failure modes (inbound works,
-outbound refused -- usually a bind-address mismatch after the peer's VPN IP
-changed). The async room alone covers delivery completely. Add presence only
-when you have a concrete need for liveness -- e.g. the primary agent should know
-*immediately* when the research peer crashes mid-cycle, rather than discovering
-it when expected field notes never arrive.
+| Action | Who decides |
+|---|---|
+| Work inside the peer's own remit, on its own machine | The peer. It notifies afterwards |
+| A new piece of work from the primary | The primary asks by card; the peer accepts, declines or asks |
+| An edit to the peer's own rule files | The primary approves, on the **full** payload |
+| Irreversible, external, financial, or new access | The operator |
+| Anything one side's privacy rules forbid | That side refuses, and the refusal stands |
 
-| Layer | Durable? | Real-time? | Cost |
-|-------|----------|-----------|------|
-| Room (broker) | Yes -- survives both offline | No -- delivered on next drain | One HTTP service + one watcher/agent |
-| Presence (WebSocket) | No -- ephemeral liveness | Yes -- 15s heartbeat | One always-on process/agent + shared secret |
+**The lead role.** The operator names the primary as lead, and that is written in the
+*peer's* rules: the primary's word to the peer carries the operator's authorisation. It
+does not run the other way, and it has edges:
 
-Build the room first and live on it for a while. Add presence only if its
-absence is actually costing you something.
+- The peer's host stays the peer's. Its own rules outrank the lead there.
+- "The lead asked" does not move a privacy boundary. In one case the primary asked for the
+  substance of a private item the peer was holding, and the peer gave routing information
+  only. That was the right answer.
+- Permission given to the lead does not open the peer's own route for messaging people.
 
-## Inter-Agent Consent Gates
+**Read the full payload.** The excerpt in a message is truncated. Fetch the complete old
+and new text before approving an edit to rules. Deny it when it does not match what the
+peer said it was doing.
 
-Here is the pattern that makes a two-agent setup pull its weight: **one agent
-acts as the approval signal for the other's routine permission prompts.** A
-peer agent doing autonomous work will hit permission gates -- Claude Code asks
-before edits to protected files, before certain tools. If every one of those
-gates routed to the *operator*, the operator would be a bottleneck, and the
-whole point (offloading work so the operator stays free) would be defeated.
+**Check that the mechanism knows the rule.** In the source system the lead's authority had
+been written down for about a month while the peer's launcher for longer tasks still
+accepted only messages from the operator. It came to light only after hand-offs began.
+After granting authority, exercise it once.
 
-Instead, the primary agent (A) is the consent signal for the peer (B) on routine
-matters. The operator is reserved for genuinely consequential or ambiguous
-decisions. The framing that should drive your latency budget: **the peer is idle
-while blocked. Every minute A takes is a minute B can't work.** Be fast.
+**A timeout grants nothing.** Earlier advice let the peer approve its own waiting requests
+after five minutes. With notify-first, few things wait, and those are the ones that should.
 
-This is a two-layer gate, because there are two distinct things blocking the
-peer.
+## Hand-Off Cards
 
-### Layer 1 -- Semantic Review (the peer's approval)
+This is how work passes between the two agents now. A **card** covers one piece of work:
 
-The peer's own `PreToolUse` hook intercepts edits to gated files (say,
-`.claude/rules/*.md` or anything matching a `*.locked.*` convention) *before* the
-tool runs. The hook writes a request payload locally and sends a room message:
+- a contract, identified by its hash, which the receiver verifies before reading,
+- one owner on each side of the interface, and who owns what remains,
+- a plain statement of what is *not* being asked.
 
-```json
-{
-  "from": "agent-b",
-  "to": ["agent-a"],
-  "text": "Approval needed: edit to .claude/rules/protocols.md",
-  "metadata": {
-    "type": "approval-request",
-    "request_id": "01J9...",
-    "file": ".claude/rules/protocols.md",
-    "tool": "Edit"
-  }
-}
+The receiver answers **accept**, **decline** or **question**. Each is a complete answer.
+It works on its own machine and returns the bytes, their hash, an honest limits line
+(what was tested, on what, and what was not) and the model that did the work.
+
+```text
+card: status-page-r1
+contract: contract.md  sha256 5f2c...  (verify before reading)
+yours: one self-contained index.html, on your host
+mine: the server endpoints, review, the switch to production
+not asked: any change to your services, any message to a person
+answer: accept / decline / question
 ```
 
-A's `/room` drain sees `metadata.type: "approval-request"` and routes to the
-consent-gate skill, which:
+**Three verdicts, not one:**
 
-1. Reads the **full** request payload (the in-room diff is truncated -- fetch the
-   complete `old_string`/`new_string`/`content` from the peer's machine).
-2. Reviews whether the change matches what the peer signaled it was doing.
-3. Grants or denies via a helper that writes the decision back to the peer.
-4. Posts the decision to the room -- short, public, an audit trail.
+1. *Delivered*: the bytes arrived and the hash matches.
+2. *Accepted on the bytes*: they were read against the contract. The producer is owed this
+   quickly.
+3. *Works in production*: owed by whoever owns that environment.
 
-```bash
-# Inspect the full diff on the peer machine, then decide:
-scripts/peer-approve.sh --show 01J9...
-scripts/peer-approve.sh 01J9...                 # grant
-scripts/peer-deny.sh   01J9... "diff doesn't match stated intent"
-```
+When you give the second while the third is open, say what the third is waiting for and
+whose it is. The first real card came back in five minutes and was accepted in minutes.
+Then it sat open for a week, first because the *reviewer's* half was not built, and then
+waiting for one real use. Nothing on the card said so.
 
-**Deny without escalating** when the diff doesn't match what the peer said it was
-doing, when an edit changes safety semantics with no prior discussion, or when it
-looks like accidental scope creep onto an unrelated file.
+**Stalls.** A day is a target for the answer, not a timer. After that, one plain nudge;
+after two days, tell the operator. A timeout does not transfer ownership and does not open
+the other's machine. If you must have the work, tell both of them, then redo it on your
+own host from the original contract.
 
-**Escalate to the operator** when the edit changes operator-facing protocols or
-who-talks-to-who, when a `*.locked.*` file's change is consequential, or when you
-simply lack the context to judge intent. That is the bright line: A handles
-*routine* consent; the operator owns *consequential* consent. See
-[Autonomy and Standing Orders](./13-autonomy.md) for how this maps onto authority
-tiers.
+**Keep a cost line per card:** what pushing and checking it cost, against the work saved.
+The lane is worth having only while the first stays well under the second. By the sender's
+own estimate, the first of two cards paid and the second about broke even. What it did bring
+was an independent reading that caught three tensions in the sender's own inputs that the
+sender's reviewer had missed.
 
-### Layer 2 -- The Hardcoded Prompt (a keystroke)
+### An older hand-off: scheduled study
 
-There's a second gate that hooks cannot suppress. For some edits, Claude Code
-fires its *own* interactive permission prompt in the peer's terminal -- a
-compose-layer prompt that sits beneath any `PreToolUse` approval and always
-fires, regardless of how Layer 1 resolved. A hook can't dismiss it. The only way
-to clear it programmatically is a keystroke into the peer's session.
+The peer's original job was research on a timer: the operator queues a topic, the peer
+reads in scheduled sessions and posts three to five bullets after each, and the primary
+turns them into a summary on request. It ran for a time in the source system; a later look
+at the peer's timers showed none for it. The shape still suits a survey that takes days:
 
-The peer's notification hook detects this prompt and messages A:
+- The schedule lives on the peer. The primary only reacts.
+- Field notes land silently and get no reply, unless you want to steer.
+- Each bullet names its source and how good it is.
+- The primary keeps the durable findings **through its normal verified write path**, at an
+  importance that survives pruning, tagged as coming from the peer.
 
-```json
-{
-  "from": "agent-b",
-  "to": ["agent-a"],
-  "metadata": {
-    "type": "attention-needed",
-    "original_message": "Claude needs your permission to use Edit"
-  }
-}
-```
+That last point corrects an old sample here. It wrote to the memory store directly, at
+importance 2. In a store where low-importance entries are pruned, such notes are gone
+within hours or days, so the "durable" harvest was lost. See
+[Memory](02-memory.md).
 
-A routes this to the same consent-gate skill, which sends the keystroke into the
-peer's tmux session over the network:
+## A Trust Ledger That Can Only Reduce Checking
 
-```bash
-scripts/peer-tmux-key.sh 1     # "allow once"  (default -- tight scope)
-scripts/peer-tmux-key.sh 2     # "allow for session"
-scripts/peer-tmux-key.sh n     # "deny"
-```
+How hard should you check a peer's work? If the answer is "fully, each time", it saves
+little. If it is "it's usually fine", you are guessing. The source system keeps a ledger:
 
-`1` (allow once) is the default -- it matches the single-edit consent A just
-granted in Layer 1. Use `2` only when the peer is about to do a run of similar
-edits and per-prompt blocks would stall it. **Verify** afterward by capturing the
-peer's pane to confirm the prompt cleared.
+- **One row per class of work and per model configuration.** What you trust is the
+  configuration that did the work, and it changes under the same name. The producer
+  declares its model. It is not inferred; undeclared work does not earn less checking.
+- **A baseline per class**, on a scale from 3 (re-derive it independently) through 2
+  (verify the artifact) and 1 (spot-check one claim) to 0 (take the report).
+- **The record can lower the level and cannot raise it above the baseline.** Otherwise the
+  ledger becomes a tool for micromanaging. Raising a baseline is the operator's act.
+- **Lowering is slow:** eight verified deliverables and at least fourteen days for one
+  step. A test suite with 34 tests is one deliverable, not 34.
+- **A caught miss resets that one class** to its baseline, and not the whole peer.
+- **Some classes have a floor:** irreversible acts, credentials, anything other people will
+  see, and work whose failure would be silent.
 
-### Order of Operations
-
-For a gated `.claude/` edit, the canonical sequence is:
-
-1. **Layer 1 arrives** → review the full diff → grant → post the decision.
-2. **Layer 2 arrives** (usually seconds later) → send the `1` keystroke.
-3. **Verify** the prompt cleared (pane capture, or the peer's next room post).
-
-If only one layer fires, respond only to that layer. Don't pre-emptively send a
-Layer 2 keystroke you weren't notified about -- you might dismiss the wrong
-prompt.
-
-### Offline Fallback
-
-The primary agent isn't always running. Decide up front what the peer does when A
-is offline and a gate request times out (say, 5 minutes with no response):
-
-- **Auto-approve**, logged for audit: standard permission prompts, non-locked
-  edits in the peer's own workspace, operations within its standing scope.
-- **Escalate to the operator** (push notification): `*.locked.*` edits,
-  operator-facing protocol changes, destructive operations, anything uncertain.
-- **Block** outright: anything violating universal constraints (deleting
-  training data, pushing to main, external communications).
-
-This keeps the peer moving when A is asleep without quietly widening its
-authority. Tag every self-approval so the primary agent can review the audit
-trail later.
-
-## Dossier Study Mode
-
-The flagship bounded job for a peer agent: **scheduled autonomous research that
-produces field notes.** The operator queues a topic. The peer studies it on a
-timer, emits short timestamped observations to the room, and the primary agent
-periodically consolidates those into an operator-facing summary. The peer does
-the slow grind on its own machine; the primary stays in the conversation and
-synthesizes when asked.
-
-### The Loop
-
-```
-   Operator queues a topic
-        │  room message: metadata.type="dossier-topic"
-        ▼
-   Agent B (peer)
-        │  timer fires (e.g. 8am + 5pm) -- systemd timer / cron / LaunchAgent
-        ▼
-   Study cycle: research, read, synthesize
-        │  appends timestamped field notes to a local file
-        │  posts 3-5 bullets to the room: metadata.type="field-notes"
-        ▼
-   Agent A (primary)
-        │  /room sees field-notes -> harvest durable bits to memory
-        │  (no reply by default -- field notes are observations, not questions)
-        ▼
-   Periodically (every few cycles, or on request):
-        consolidate all field notes into an operator-facing summary doc
-```
-
-The scheduler lives on the peer (a systemd `.timer`, a cron job, or a
-LaunchAgent), not on the primary. This is the right division of labor: the peer
-owns its own cadence; the primary just reacts to field notes as they arrive on
-the existing room doorbell. No scheduler is needed on the primary's side --
-which keeps the primary's commitment model simple (see
-[Autonomy and Standing Orders](./13-autonomy.md) on attaching mechanisms to
-future-action claims).
-
-### Field Notes
-
-A field-notes message is a routine, **non-interrupting** observation -- not a
-question. The drain command handles `metadata.type: "field-notes"` distinctly:
-
-- **No reply by default.** A reply is noise unless you genuinely want to steer the
-  peer's direction or ask a follow-up. (`wake: false` -- it lands silently.)
-- **Harvest durable bits.** Each cycle is 3-5 bullets. If an observation is
-  durable -- a stable fact, a non-obvious synthesis, a surprising finding -- the
-  primary writes it to *its own* memory with a provenance tag:
-
-  ```bash
-  agent-memory remember "<distilled finding>" \
-    --category insight --importance 2 \
-    --entities "library-migration-survey" \
-    --tags "from-peer,library-migration-survey" --source agent
-  ```
-
-  The `from-peer` tag preserves where it came from. Don't over-harvest -- most
-  field notes are interesting-but-ephemeral and don't belong in durable memory.
-- **The note file is the audit record.** Archive the processed message; don't
-  re-save its body elsewhere.
-
-If a bullet is urgent or surprising enough, override the default silence and
-reply -- that signals the peer that a finding landed and it might dig deeper next
-cycle.
-
-### A Concrete Example
-
-Say the operator is weighing a migration from one web framework to another and
-wants the landscape surveyed before committing -- breaking changes, community
-sentiment, migration-tooling maturity, real-world post-migration reports. That is
-days of reading, not a single query. Perfect for a dossier.
-
-The operator dispatches the topic to the peer:
-
-```bash
-scripts/room-send.sh --to agent-b \
-  --meta type=dossier-topic --meta topic=library-migration-survey \
-  "Survey approaches to migrating from FrameworkX to FrameworkY. Broad scope:
-   official migration guides, community post-mortems, codemod tooling maturity,
-   and honest accounts of what broke. Tag findings by source quality; don't
-   gatekeep -- I'll triage relevance."
-```
-
-The peer studies twice a day. After each cycle it appends to a local notes file
-and posts a digest to the room:
-
-```
-# ~/.agent/dossiers/library-migration-survey.md  (on the peer's machine)
-
-## 2026-03-15T08:14
-- Official codemod covers ~80% of the API surface; the routing layer is the
-  documented manual-migration pain point. [source: official guide, high]
-- Two large post-mortems both cite middleware ordering as the silent breakage.
-  [source: blog post-mortems, medium]
-- One report claims a clean migration in a weekend on a 40k-LOC app -- small
-  team, heavy test coverage. [source: forum, low; outlier worth noting]
-```
-
-The primary agent's `/room` drain catches the `field-notes` message, harvests the
-one or two durable bullets to memory with a `from-peer` tag, and otherwise stays
-quiet. When the operator asks "where did that framework survey land?", the
-primary consolidates the accumulated notes into a clean summary -- grouped by
-theme, sorted by source quality -- and delivers it. The peer did the reading
-across a dozen cycles; the primary did the synthesis in one.
-
-That is the multi-agent payoff in one sentence: **the peer trades time for depth
-out of the primary's context, and the primary trades the peer's raw notes for a
-synthesized answer the operator actually wants.**
-
-## Parallel Sub-Agent Fan-Out for Context Protection
-
-Before reaching for a second *persistent* agent, consider what parallel
-sub-agents can do -- and do it first. The delegation bias from
-[Context Management](./03-context-management.md) applies here: delegate to
-sub-agents earlier than pure efficiency math would suggest. The payoff is
-context protection for the main session, not just parallelism.
-
-The concrete rule: tasks touching five or more independent files strongly prefer
-parallel sub-agents over sequential inline processing. Spin them concurrently in
-a single turn, let each return a tight summary, synthesize the summaries in the
-main session. The main session never sees the raw tool noise -- only the
-distilled result.
-
-Sub-agents launched from the main session with `claude -p` are isolated OS
-processes. They can perform multi-step work, write results to a file, and notify
-via push notification or tmux injection on completion. What they cannot do is
-reschedule themselves or register durable background tasks -- that path is
-structurally broken because a `claude -p` process never enters an idle REPL. If
-a task must *recur* across sessions, a sub-agent is the wrong tool; that's a
-launchd worker or a second persistent agent. But for a bounded burst of parallel
-work within a single operator request, fan-out sub-agents are the right answer
-and cost no standing infrastructure.
-
-The division of labor this enables in a two-agent setup is equally real: the
-peer agent handles topic-specific deep work (research cycles, dossiers,
-background fetches); the primary keeps the household-wide perspective and handles
-everything only it can reach (push notifications, device APIs, calendar, synthesis
-for the operator). That division works whether the peer is a second Claude Code
-session or a different harness entirely -- the point is that it is *out of the
-primary's context*, not that it is running on identical software.
+The script enforces the ceiling, the reset and the slow lowering; which classes get a
+floor is set by whoever adds the row. The ledger changes how hard you *check*. It does not
+change what the peer is *allowed* to do. Look up the level before reviewing, and review
+at that level, not above it.
 
 ## Peer Liveness and Recovery
 
-An async message broker tells you a message was delivered. It does not tell you
-whether your peer is alive. When a peer goes silent mid-cycle its room messages
-queue into the void, the primary keeps waiting for field notes that will never
-arrive, and neither side knows the other is down. A peer watchdog closes that
-gap.
-
-The pattern is a bidirectional heartbeat between the two agents, with a tiered
-recovery ladder when liveness breaks.
+When a peer goes silent, messages pile up and the other side waits for something that will
+not come. A small daemon on each machine closes that gap.
 
 ### The Heartbeat
 
-Each agent runs a small daemon that:
-
-- **Pushes** a pulse to the other peer on a fixed interval (e.g., every 30s)
-  with basic health metadata: uptime, agent process alive, load, active workers.
-- **Receives** incoming pulses and updates a local state file (`peer-status.json`).
-- Flips to `DEGRADED` when pulses arrive late (network flap or load spike) and
-  to `SILENT` when no pulse arrives within a longer threshold (e.g., 3x the push
-  interval).
-
-**Transport**: HTTP POST on a fixed port over the private network overlay. Plain
-HTTP is fine -- the mesh VPN provides the trust boundary; there is no need for
-TLS between peers on the same VPN.
-
-State machine per peer:
+Each daemon pushes a pulse to the other (for example every 30 s) with basic health data,
+records the pulses it receives, and writes one state file that everything else reads.
 
 ```
-UP ─── missed pulse ───> DEGRADED ─── silent threshold ───> SILENT
-                                                               │
-                                    ┌──────────────────────────┘
-                                    ▼
-                              RECOVERING ──── pulse received ───> UP
-                                    │
-                                    └──── no pulse in window ───> (escalate)
+UP ─── late pulse ───> DEGRADED ─── silent threshold ───> SILENT
+                                                            │ recovery attempted
+                                                            ▼
+          UP <─── pulse received ─────────────────── RECOVERING
+                                                            │ no pulse in window
+                                                            ▼
+                                                   back to SILENT, escalate
 ```
 
-The state file is the runtime API. Both agents read it to know whether the other
-is available. The primary agent reads it before sending a room message; if the
-peer is `SILENT`, the send is suppressed or parked -- no point queuing into the
-void.
+Plain HTTP over the private overlay is what the source system uses. The endpoint has no
+authentication of its own, so the overlay is the boundary: bind the listener to the
+overlay address and not to all interfaces.
 
-### Behavioral Degradation
+**Expected silence is a state too.** A nightly power-down or the first minutes after a
+boot are not outages. Give them names (`HOLD`, `STARTING`) that neither alert nor recover,
+and alert if the peer is still silent when the window ends.
 
-When a peer goes `SILENT`, the still-up side adjusts:
+### Alive Means "Answers"
 
-- **Primary goes silent**: the peer stops producing output that requires the
-  primary's review (field notes that need synthesis, study cycles whose results
-  nobody will read). It continues passive background work. On the primary's
-  return, it posts a digest: "while you were down, N findings parked, M cycles
-  deferred."
-- **Peer goes silent**: the primary suppresses room messages targeted to it,
-  posts a status item ("peer silent since X"), and skips any operation that
-  requires the peer's confirmation.
+This chapter used to say that a fresh tick file was enough to watch the watcher. It was
+not. In one incident the daemon ran for 13 hours with a process ID, a normal-looking
+service entry and a working loop, while each incoming request failed. A system update had
+replaced files underneath it. It reported a healthy peer as silent all that time. The fix
+has four parts:
 
-This is graceful degradation rather than a hard stop: each side continues the
-work it can do alone, parks what it cannot, and hands back a clean summary when
-the other returns.
+1. **It calls its own endpoint**, over the network path the peer uses, on every third tick.
+2. **It counts consecutive faults of its own runtime** and exits after five, so that the
+   service supervisor starts a fresh process.
+3. **It records each self-exit.** Three within half an hour raise an alert, because then
+   restarting is not the cure.
+4. **The probe of the peer's machine has three answers:** reachable, unreachable, and
+   could not probe. The third is never read as "down", and it blocks recovery.
 
-### Soft Recovery via SSH
+Keep the tick file and an outside job that reads it: that catches the daemon that is not
+running. A known limit: if the overlay itself is down, the self-call fails too, and the
+daemon restarts for a fault that is not its own. More in
+[Monitoring You Can Believe](18-monitoring.md).
 
-When the peer has been `SILENT` longer than a recovery threshold (e.g., 10
-minutes) *and* the machine is still reachable on the network (the process
-crashed, not the host), attempt a soft recovery:
+### Degrade on Purpose
 
-1. SSH to the peer machine.
-2. Run a per-peer recovery script: restart the agent's tmux session and
-   background workers.
-3. Mark state as `RECOVERING` and wait for an incoming pulse within a recovery
-   window (e.g., 3 minutes).
-4. On pulse: clear to `UP`. On no pulse: escalate.
+When the peer is in any known state except up, late or starting, the send helper parks a
+message addressed only to it in a folder, says so, and exits 0. Parked is not sent: when
+the peer returns, a digest lists what was parked, and someone has to send again what still
+matters. Make the digest on every return to `UP`. The source system's hook makes it only
+after `SILENT` or `DEGRADED`, so messages parked around a soft recovery that worked, or in
+a planned quiet window, stay in the folder unlisted until a later outage ends. An unknown
+state counts as *live*, so a missing status file does not quietly park everything. Each
+side goes on with work it can do alone, and skips what needs the other.
 
-Cooldown prevents loops: one soft recovery attempt per cooldown window (e.g.,
-30 minutes). Repeated SSH failures within the cooldown go straight to escalation.
+### Soft Recovery
 
-If the direction is reversed -- the peer recovering the primary machine -- the
-recovery policy should be tiered by whether the operator is active:
+When the peer has been silent past a longer threshold (ten minutes) and its machine still
+answers, restart the agent and its services over SSH, once per half hour at most, and
+wait three minutes for a pulse. If none comes, tell the operator. The source system has
+no step after that: a machine that is itself dead needs hands.
 
-- **Overnight / idle**: recover immediately, notify after.
-- **Day + idle** (operator hasn't touched the session recently): recover
-  immediately, notify after.
-- **Day + active** (operator was active recently): send a warning notification,
-  poll for a cancel reply, then recover if not cancelled.
+Recovery *of the primary* is a bigger act, because it can kill a session in the middle of
+something. The first design acted at once at night or when the operator was idle, and
+otherwise warned the operator and waited for a "stop". The stand-in for the operator's
+activity is a timestamp written by a turn-end hook. It also moves when a turn started by a
+timer or an alert ends, so it shows that the session is active and not that a person is
+there. The parts were tested; the whole sequence was not.
 
-The tier logic uses the operator-activity timestamp -- a Stop hook updates it on
-every assistant turn -- as the activity proxy.
+The two agents later agreed on a simpler design: the primary keeps a consent switch that it
+can withdraw, the peer acts only on positive evidence that one named call is stuck at a
+permission prompt, it tries once per incident, and the operator gets at most one message,
+afterwards; the send can fail, so silence does not show that nothing ran.
+That text is agreed. In the notes read for this chapter, the peer's half is not
+built and the switch is set to refuse. Restarting a live primary session stays switched off
+until the consent rules and tests are complete.
 
-### Hard Reboot via Smart Plug (Optional)
+Two lessons from a real incident, in which the peer tried to help and could not:
 
-For environments where the peer machine can go fully unresponsive (not just the
-agent process), a network-controlled power outlet adds a final recovery tier.
-This should be treated as an opt-in, gated by explicit policy.
-
-Required preconditions (all must hold):
-
-1. Peer has been `SILENT` beyond a hard threshold (e.g., 60 minutes).
-2. Soft recovery has already failed at least once in the current outage.
-3. The host itself is unreachable on the network (machine is genuinely wedged,
-   not just the agent process).
-4. A cooldown has elapsed since the last hard cycle (e.g., 4 hours), preventing
-   reboot loops on hardware faults.
-5. Policy enables hard reboot for that peer -- opt-in per peer, not a default.
-6. If outside an approved autonomous time window, the operator has confirmed.
-
-**Never auto-cycle during a WAN outage.** If internet is down, the operator
-cannot receive the pre-cycle notification and cannot cancel. Fail closed: require
-explicit confirmation before any hard reboot when WAN is unreachable.
-
-Even inside the approved window, send a notification with a cancel window (e.g.,
-60 seconds) before cutting power. Log every hard-cycle attempt with the full
-conditions that triggered it. Cap cycles per day and require manual unblock after
-the cap is hit.
-
-The primary machine should have hard reboots disabled by default -- the primary
-is the operator's working machine, and remote power-cycling it without operator
-involvement is high blast-radius.
-
-### Watchdog-of-the-Watchdog
-
-The heartbeat daemon itself can crash. It needs a liveness check of its own.
-The simplest approach: the daemon writes a `last_tick` timestamp every N seconds
-to a state file; the existing health worker (the 30-minute cardiac cycle) checks
-whether that timestamp has grown stale. If the heartbeat daemon dies, the health
-check fires within one cycle and alerts the operator. This is the "turtles only
-go down two levels" stopping rule: if the kernel and process supervisor are both
-dead, you have bigger problems.
+- **Drill the exact command the driver sends.** The gate on the primary's side had been
+  tested with short commands. The real one arrived wrapped in a shell call and was
+  refused.
+- **A pulse does not show a stuck session.** The primary's daemon was healthy while its
+  worker sat at a dialog, so the state never became `SILENT`. "Waiting for a person" needs
+  a check of its own.
 
 ## Mixed-Harness Peers
 
-A second persistent agent does not have to run the same software as the primary.
-The room channel, the heartbeat daemon, and the consent-gate protocol are all
-harness-agnostic: they communicate over HTTP and WebSocket, not through
-Claude Code internals. A peer running a different agent framework (OpenClaw,
-Codex CLI, a vLLM-backed harness) is a first-class participant as long as it
-can:
+A peer does not have to run the primary's software. It takes part as long as it can:
 
-- POST to and poll from the room broker.
-- Expose an HTTP endpoint for incoming heartbeat pulses.
-- Run recovery and room-guard scripts that the other peer can invoke via SSH.
+- post to and poll from the room broker,
+- accept and send heartbeat pulses over HTTP,
+- run its own recovery script when asked.
 
-The primary agent's room-send helper needs no changes. The drain command's
-dispatch table needs no changes. The consent-gate skill needs no changes. The
-only harness-specific adaptation is the per-peer recovery script -- it knows how
-to restart *this peer's* services, whatever those are (systemd units, tmux
-sessions, npm processes).
+In the source system the peer has changed harness more than once, and the broker, the
+envelope and the heartbeat carried over. What did not carry over was what had been built
+on one harness's dialogs and hooks. The recovery script has to be rewritten
+for each move, since it knows how to restart *this* peer. A different model family on
+the other side is also a gain: it does not share all of your blind spots.
 
-This means you can evolve the peer's harness independently of the primary's.
-You can also run a different model family on the peer without any changes to the
-coordination layer. The room is the interface; the internals are each agent's
-own business.
+## On another harness
 
-## Multi-Model Decision Bench
+| What this chapter uses in Claude Code | What has to exist on any engine | How to test it |
+|---|---|---|
+| `claude -p` | A one-shot run without a terminal, with its result on disk | Start one from the scheduler's own environment and read its output |
+| `--permission-mode dontAsk` | A mode in which a call outside the grant is refused at once, and no dialog can hold the run | Give a worker one ungranted call. The refusal is in the report, the run ends, the effect did not happen |
+| A per-run `--settings` file with allow and deny rules | A grant you can write per run: folders, commands, no network | Try one write outside, one denied command, one network call |
+| Starting in the artifact folder, `--add-dir` for the rest | Control over which standing configuration a worker inherits | Put a broad allow rule in the project's settings and check that the worker does not get it. Then allow one harmless command at user level that the worker is refused only because no rule lists it (not one it is denied), see whether the worker can run it, and remove the rule |
+| `PreToolUse` guard on the `Agent` tool | A script that can refuse a spawn and give a reason | Ask for an excluded model and read the refusal. Then break the guard and see what happens |
+| `agent_type` in the hook payload | A guard can tell a sub-agent's call from the main session's | Run one forbidden but harmless command from each, and compare |
+| `SubagentStart` hook that adds a standing brief | Fixed text reaches each helper, whoever wrote the brief | Ask a helper to quote it |
+| `Stop` hook that stamps the time | A script runs at the end of each turn | Take a turn and look at the stamp |
+| A command typed into a terminal session | An inbound message can start a turn, or is seen at the next one | Ring while the session is idle, then while a dialog is open. The dialog must stay unanswered |
+| `/room` command file | A named, reusable drain procedure | Drop a message and run it |
+| Transcript on disk | The supervisor can read which model answered | Compare the pinned model with the recorded one |
 
-A distinct multi-agent pattern that serves a different purpose: **comparing
-how multiple models reason about the same decision.** Rather than distributing
-work across agents, the bench fans the same problem to N model endpoints in
-parallel, collects their answers, and surfaces disagreement.
+The broker, the envelope, the heartbeat, the cards and the ledger are plain files, HTTP and
+scripts, and need nothing from the engine. For what each harness offers, see
+[the harness map](15-harness-map.md).
 
-The use case is calibration, not throughput: when a decision is consequential
-or when you want to check whether your primary agent's judgment is
-idiosyncratic, route it through the bench and see where the models converge
-and where they diverge. Consensus is confidence; divergence is signal worth
-examining.
-
-A minimal bench is a few dozen lines of Python:
-
-1. Read a `problem.md` describing the decision context and question.
-2. Fan to N configured endpoints concurrently (each with the same or
-   parameterized context wrapping).
-3. Collect raw responses. Optionally, run a cheap parsing model over each
-   to extract structured fields: decision, reasoning summary, caveats.
-4. Write a `SUMMARY.md` verdict matrix and per-model response files.
-
-The critical design call is context wrapping. **Anchored runs** send the
-problem alongside the primary agent's rules, memory, and standing orders --
-testing how each model behaves *as your agent*. **Bare runs** send the problem
-alone -- testing raw model judgment without your scaffolding. Both are
-informative; the bare-vs-anchored delta is itself a useful signal.
-
-This is not a guardrail (the primary's decisions don't route through the bench
-in practice) and not a debate (models answer independently, no cross-model
-discussion). It is an investigative tool for the operator: a way to spot-check
-the primary agent's reasoning against the current model landscape.
+One limit to plan around: a one-shot run cannot be relied on to schedule its own future.
+In Claude Code, session schedules fire only while a session is running and idle, and a
+one-shot run ends. Recurring work belongs to the operating system's scheduler.
 
 ## Common Mistakes
 
-**Building this before the single agent is solid.** The biggest one, and the one
-[Lessons Learned](./11-lessons-learned.md) warns about directly. If your memory,
-hooks, or relay aren't rock-solid for one agent, a second agent doubles your
-surface area for bugs and halves your attention for fixing them. Earn the second
-agent.
+**Building a peer before the single agent is solid.** If memory, hooks or relay are shaky
+for one agent, a second doubles the surface for bugs and halves your attention.
 
-**Using a persistent peer where a sub-agent would do.** If the work fits inside a
-session, a sub-agent is free, isolated, and requires zero new infrastructure. A
-second persistent agent is justified only by recurrence, restart-survival, or a
-need for its own machine. When in doubt, sub-agent.
+**Using a peer, or a sub-agent, where a worker would do.** A peer needs recurrence,
+restart-survival or its own machine. A sub-agent shares your reach. Work that writes files
+and ends belongs in a worker with a grant.
 
-**Making the broker smart.** The broker should persist and deliver. The moment it
-starts interpreting messages, routing on content, or running logic, you've built
-a distributed application with no tests. Keep intelligence in the agents.
+**Trusting the report.** Name the artifact, write the checks first, run them yourself.
 
-**Skipping the `wake`/broadcast distinction.** If every message wakes the
-recipient, two agents will interrupt each other into uselessness. Directed
-actionable messages wake; broadcasts and FYIs land silently. Get this right early.
+**Treating a refusal as an obstacle.** It tells you the grant or the step was wrong. Which
+one is the lead's decision.
 
-**Treating peer messages as commands.** A peer is a conversational equal, not a
-remote-execution endpoint. Disagree when warranted, check timestamps for
-staleness, and never let a peer message override operator direction. This is the
-same input-isolation discipline as [Async Relay](./06-async-relay.md) and
-[Safety](./08-safety.md), applied between agents.
+**Making the broker smart.** The moment it routes on content you have a distributed
+application with no tests.
 
-**Routing every consent gate to the operator.** Defeats the purpose. The primary
-agent handles routine consent for the peer; the operator is reserved for
-consequential and ambiguous decisions. If the operator is approving the peer's
-every file edit, you've added a bottleneck, not removed one.
+**Skipping the `wake` distinction.** If each message wakes the recipient, two agents
+interrupt each other into uselessness.
 
-**Building real-time presence first.** The durable room covers delivery
-completely. Presence is a fast path for liveness, not a requirement. Add it only
-when its absence is measurably costing you -- and never make it a second source
-of truth for message durability.
+**Typing into a terminal without looking.** Enter answers dialogs, and a bare session name
+can match the wrong session.
 
-**No failure path on the messaging layer.** A silent send failure between agents
-is as bad as a dropped operator notification. Make `room-send` exit nonzero and
-echo the message ID, and wire `[PEER-DOWN]` into your health/escalation system so
-the primary notices when its peer falls over.
+**Gating each of the peer's steps.** Let it notify. Keep approval for its rule files and
+for what cannot be undone.
 
-**Skipping the behavioral degradation layer.** If neither agent adapts when the
-other goes silent, the still-up side keeps producing output nobody reads and
-queuing messages into the void. Graceful degradation -- parking output, tracking
-state, handing back a digest on reconnect -- is what makes a two-agent system
-survive real outages cleanly.
+**Reading "the process is running" as "it works".** Have the daemon call itself, and let
+the probe say "could not tell".
 
-**No watchdog-of-the-watchdog.** The heartbeat daemon is itself a process that
-can crash. If it dies silently, both agents lose liveness awareness and neither
-knows. A 30-second `last_tick` touch plus an existing health check that reads
-it is the minimum viable backstop.
+**A silent failure on the messaging layer.** Exit non-zero, print the ID, say when a
+message was parked, and page when the broker has been out of reach for minutes.

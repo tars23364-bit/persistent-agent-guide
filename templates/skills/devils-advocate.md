@@ -8,13 +8,16 @@ hard-to-reverse, or suspiciously-clean decisions."
 
 # Devil's Advocate Protocol
 
+<!-- Claude Code mechanism: skill frontmatter (the description triggers loading), and role files
+     in .claude/agents/ whose `tools` line limits what a helper can call. -->
+
 The most expensive mistakes are the ones you were excited about. This skill
 forces a proposal through a structured debate before you commit: one sub-agent
 builds the strongest possible case *for* it, a second sub-agent (running with
 the [anti-sycophancy](anti-sycophancy.md) directive) is *forbidden from agreeing*
 and tears it apart, and the main agent synthesizes the tension for you to
-decide. The value is the forced dissent — a single agent reasoning alone will
-rationalize; two adversarial roles will not.
+decide. The value is the forced dissent — a single agent reasoning alone tends to
+rationalize; a role that is forbidden to agree makes that harder.
 
 ## When to Suggest It
 
@@ -41,18 +44,35 @@ Keep it factual — don't bias it toward either side.
 
 ### 2. Spawn the Advocate
 
-Spawn a sub-agent (a capable model, in a read-only / plan mode). Prompt it to
-build the strongest case **for** the proposal: core argument, supporting
-evidence from the briefing and referenced files, anticipated objections with
-preemptive responses, and a confidence level (HIGH / MEDIUM / LOW). Tell it the
-case will be handed to an adversary — weak arguments hurt it. Save the case to
-a file.
+Define the role once, in a file, with an explicit tool list
+(`.claude/agents/da-advocate.md`):
+
+```text
+---
+name: da-advocate
+description: Builds the strongest case FOR a proposal from a briefing file. Read-only.
+tools: Read, Glob, Grep
+model: opus
+---
+
+You are the ADVOCATE in a devil's advocate debate. Read the briefing and the files it
+names, and argue FOR the proposal. Your case goes straight to an adversary, so a claim
+you cannot support will be the first thing attacked. Where the evidence is thin, say so.
+
+Report, then stop:
+1. Core argument
+2. Supporting evidence, from the files themselves
+3. Likely objections and your answers
+4. Confidence: HIGH / MEDIUM / LOW
+```
+
+Spawn it with only the topic and the briefing's path. It has no write tool, so **the
+main session files its report word for word**.
 
 ### 3. Spawn the Adversary
 
-Spawn a second sub-agent (same model tier, plan mode) with the anti-sycophancy
-directive active. Give it both the briefing and the Advocate's case. Hard
-constraints:
+A second role file with the same tool list and the anti-sycophancy directive in its
+text. Give it both the briefing and the Advocate's case. Hard constraints:
 
 - It **must** argue against the proposal and is **forbidden** from concluding it's correct.
 - It **must** name the single most dangerous *unstated* assumption.
@@ -60,8 +80,8 @@ constraints:
 - It must not soften its dissent.
 
 But: finding a flaw is not the same as killing the idea. Require it to
-distinguish "this is wrong" from "this is right but fragile *here*." Save the
-critique to a file.
+distinguish "this is wrong" from "this is right but fragile *here*." The main
+session files this report word for word too.
 
 ### 4. Synthesize
 
@@ -80,7 +100,16 @@ independent external review.
 
 ## Design Notes
 
-- **Both roles run in plan mode** — pure reasoning, no file edits, no execution.
+- **The tool list is the restriction, not a sentence and not a mode.** An earlier
+  version of this template told you to spawn both roles in "plan mode". In the source
+  system that setting turned out to be ignored: helpers inherited the parent's
+  permissions, so both roles could have written files. If you copied it, move the limit
+  into the role files. To check: ask each role to list its tools. You should see the
+  three above and nothing that writes or runs commands. That covers the tool list only;
+  it does not show that no other route exists.
+- **A new role file may not be callable at once.** In one case it took about nine
+  minutes to appear in a running session. The roles also resolve only from inside the
+  project folder that holds them.
 - **Never weaken the Adversary's no-agreement constraint.** The moment it's
   allowed to conclude "actually this is fine," the protocol collapses back into
   the single-agent rationalization it exists to prevent.

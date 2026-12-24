@@ -5,196 +5,264 @@ but limited. Adding voice input and output transforms the interaction model --
 you can talk to your agent while your hands are busy, and it can speak alerts
 without you watching a screen.
 
-This chapter covers the full voice pipeline: text-to-speech output, speech-to-text
-input, wake word detection, push-to-talk, and the critical problem of echo
-suppression.
+It also puts a live microphone and a loudspeaker in a room where people live. This
+chapter covers both halves: the pipeline (speech output, speech input, wake word,
+push-to-talk, echo suppression) and the gates that keep it from talking to the wrong
+person or recording a room that did not ask for it.
+
+If you copied samples from an earlier version of this chapter, several of them fail as
+printed. [What to change](#if-you-copied-the-earlier-samples) is listed near the end.
 
 ## Architecture Overview
 
 The voice system has two independent halves:
 
-```
+```text
 Voice Input                          Voice Output
 ─────────────                        ─────────────
-Wake word (Porcupine) ─┐             Agent response
-Push-to-talk (PTT) ────┤                  │
-                        ▼                  ▼
-                   Speech-to-text     Stop hook (POST)
-                   (Whisper/API)           │
-                        │                  ▼
-                        ▼             TTS daemon (:7700)
-                   Text injected      (local model)
-                   into tmux               │
-                        │                  ▼
-                        ▼             Audio playback
-                   Agent processes         │
-                   as normal text          ▼
-                                      Echo suppression flag
+Wake word ─────────────┐             Agent response
+Push-to-talk key ──────┤                  │
+  (presence gate:      │                  ▼
+   closed on doubt)    ▼             Stop hook (POST)
+                  Recorder                │
+                  (hard length limit)     ▼
+                       │             Speech daemon (:7700)
+                       ▼             toggle, quiet hours,
+                  Speech-to-text     presence gate (open on doubt),
+                       │             digest, budget
+                       ▼                  │
+                  Reject artefacts        ▼
+                       │             Audio playback
+                       ▼                  │
+                  Dialog check,           ▼
+                  then typed or      Echo suppression flag
+                  queued             (pauses the listener)
 ```
 
 Input and output are controlled by separate toggles. This separation matters:
 you might want voice output without wake word listening, or push-to-talk input
 without the agent speaking back.
 
-One design clarification worth calling out early: **PTT is purely an input
-method.** It just delivers transcribed text into the agent session. Whether the
-agent speaks back is controlled entirely by the Voice Response toggle, not by
-how the input arrived.
+One design clarification worth calling out early: **push-to-talk (PTT) is purely an
+input method.** It delivers transcribed text into the agent session. Whether the
+agent speaks back is controlled by the Voice Response toggle, not by how the input
+arrived.
+
+## Two Gates, Opposite Defaults
+
+If you have any sensor that says who is at the desk (a radar, a camera, a keyboard idle
+timer), both halves can use it. They need opposite answers when the sensor is unsure:
+
+| Gate | Refuses when | On a missing or old reading | Why |
+|---|---|---|---|
+| **Speaking** | The sensor positively says the operator is away, or that someone else is at the desk | Speaks | A broken sensor should not mute the agent for weeks |
+| **Recording** | Anything other than a fresh, positive "the operator is here" | Refuses, with a distinct sound | A broken sensor should not open a microphone on other people |
+
+```python
+# workers/presence_gates.py
+import json
+import time
+from pathlib import Path
+
+PRESENCE = Path.home() / ".agent" / "presence.json"
+
+def read_presence(max_age):
+    """(state, who), or None if the reading is missing, damaged or old."""
+    try:
+        if time.time() - PRESENCE.stat().st_mtime > max_age:
+            return None
+        data = json.loads(PRESENCE.read_text())
+        return data["state"], data.get("identity")
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+def may_speak():
+    seen = read_presence(180)
+    if seen is None:
+        return True                      # doubt: speak
+    state, who = seen
+    return state != "away" and who in (None, "operator")
+
+def may_record():
+    return read_presence(120) == ("present", "operator")      # doubt: refuse
+```
+
+Two details go with the recording gate. **Stopping a recording is always allowed**, with
+no check. And the refusal makes a sound, so a refused press does not look like a dead key.
+
+In the system this guide was written from, the recording gate covers the push-to-talk
+key. The wake word is not presence-gated: it listens while its toggle is on. Gate it too
+if other people share the room.
+
+**To check both:** press the key with the presence file fresh, then with it deleted, then
+with it an hour old. The last two should refuse. Then ask for speech in the same three
+states. It should speak in each.
 
 ## The TTS Daemon Pattern
 
-The core design decision: TTS runs as a **separate HTTP daemon**, not inside the
-agent process. This matters for several reasons:
+The core design decision: speech output runs as a **separate HTTP daemon**, not inside
+the agent process. This matters for several reasons:
 
-1. **Zero token cost, zero API calls.** The agent never calls a "speak" tool for
-   normal responses. A Stop hook POSTs the response text to the daemon after each
-   turn. The daemon handles synthesis entirely locally -- no cloud API involved.
+1. **No tokens spent on speaking.** The agent does not call a "speak" tool for normal
+   responses. A Stop hook POSTs the response text to the daemon after each turn.
 2. **Decoupled lifecycle.** The daemon survives session restarts. Voice doesn't
    break when the agent reboots.
-3. **Toggle independence.** The daemon checks the voice toggle file before
-   speaking. If voice is off, it returns immediately. The agent doesn't need to
-   know or care about the current toggle state.
-4. **Selective override.** The agent can still call a `speak` MCP tool directly
-   for forced alerts (e.g., urgent escalations when voice is off), but this is
-   the exception. Normal conversation goes through the hook exclusively.
+3. **One place for the gates.** The daemon checks the toggle, quiet hours and presence
+   before speaking. The agent doesn't need to know the current state.
+4. **Selective override.** The agent can still ask for forced speech through a small tool
+   (e.g., an urgent escalation when voice is off), but this is the exception.
 
 ### Daemon Implementation
 
-The daemon is a lightweight HTTP server running on localhost. The essential
-structural skeleton -- endpoints, toggle checks, speaking flag, quiet hours,
-and follow-up listen signal -- looks like this:
+The daemon is a lightweight HTTP server on localhost. The sample is one program in two
+parts, and it has been run only with stand-ins for the audio parts. The samples import
+each other by bare name. Keep `server.py`, `presence_gates.py`, `doorbell.py`, `push.py`
+(the last two are in the [async relay chapter](06-async-relay.md)), the `secret_store.py`
+that `push.py` imports (its import line says where that comes from) and the voice files in
+one folder, or set `PYTHONPATH` in each LaunchAgent to the folders that hold them.
+
+Part one plays audio:
 
 ```python
-# workers/tts-daemon/server.py
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from pathlib import Path
+# workers/tts-daemon/server.py, first half
 import json
+import os
+import re
 import subprocess
+import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
-HOST = "127.0.0.1"
-PORT = 7700
+from presence_gates import may_record, may_speak
 
-TOGGLE_FILE    = Path.home() / ".agent" / "voice-response"
-SPEAKING_FLAG  = Path.home() / ".agent" / "voice-speaking"
-FOLLOWUP_FLAG  = Path.home() / ".agent" / "voice-followup"
-QUIET_OVERRIDE = Path.home() / ".agent" / "voice-quiet-override"
+STATE = Path.home() / ".agent"
+SPEAKING = STATE / "voice-speaking"
+FOLLOWUP = STATE / "voice-followup"
+OVERRIDE = STATE / "voice-quiet-override"
+PLAYER = ["afplay"] if sys.platform == "darwin" else ["mpv", "--no-video"]
+MAX_PLAY = 120           # seconds; the listener's stale limit must be longer
 
-# Quiet hours: no unforced speech between 22:00 and 07:00 local time.
-# A toggle left ON overnight must not speak autonomous output.
-QUIET_START, QUIET_END = 22, 7
-QUIET_OVERRIDE_TTL = 10 * 3600  # stale flags auto-deleted
+_lock = threading.Lock()
+_player = None
+_ticket = 0              # only the newest request may play
 
-_playback_lock = threading.Lock()
-_playback_proc = None  # current afplay/mpv subprocess
+def setting(name, default):
+    try:
+        return (STATE / name).read_text().strip()
+    except OSError:
+        return default
 
-class TTSHandler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        if self.path == "/speak":
-            self._handle_speak()
-        elif self.path == "/stop":
-            self._handle_stop()
-        else:
-            self.send_response(404); self.end_headers()
+def take_turn():
+    """Stop whatever is playing and claim the speaker."""
+    global _ticket
+    with _lock:
+        _ticket += 1
+        if _player and _player.poll() is None:
+            _player.kill()
+        SPEAKING.unlink(missing_ok=True)
+        return _ticket
 
-    def _handle_speak(self):
-        length = int(self.headers.get("Content-Length", 0))
-        body   = json.loads(self.rfile.read(length))
-        text   = body.get("last_assistant_message", body.get("text", ""))
-        force  = body.get("force", False)
-
-        # Check voice toggle
-        if not force:
-            toggle = TOGGLE_FILE.read_text().strip() if TOGGLE_FILE.exists() else "off"
-            if toggle != "on":
-                self._ok({"status": "skipped", "reason": "voice off"})
-                return
-
-        # Check quiet hours (unless forced or override flag present + fresh)
-        if not force and self._in_quiet_hours():
-            self._ok({"status": "skipped", "reason": "quiet hours"})
-            return
-
-        # Set echo-suppression flag, synthesize, play
-        Path(SPEAKING_FLAG).touch()
+def speak(text, ticket):
+    global _player
+    path = synthesize(text)
+    finished = False
+    try:
+        with _lock:
+            if ticket != _ticket:
+                return           # a newer request or a stop arrived meanwhile
+            SPEAKING.touch()
+            _player = player = subprocess.Popen([*PLAYER, path])
         try:
-            audio = synthesize_speech(text)   # local TTS model (see below)
-            play_audio(audio)
-            # Follow-up listen: if response is a question, open mic for 5s
-            if text.strip().endswith("?") and TOGGLE_FILE.exists():
-                Path(FOLLOWUP_FLAG).write_text("5")
-        finally:
-            Path(SPEAKING_FLAG).unlink(missing_ok=True)
+            finished = player.wait(timeout=MAX_PLAY) == 0
+        except subprocess.TimeoutExpired:
+            player.kill()
+    finally:
+        os.unlink(path)
+        with _lock:
+            if ticket == _ticket:
+                SPEAKING.unlink(missing_ok=True)
+    if finished:
+        offer_followup(text)     # see Follow-Up Listening
 
-        self._ok({"status": "ok"})
-
-    def _handle_stop(self):
-        with _playback_lock:
-            global _playback_proc
-            if _playback_proc:
-                _playback_proc.terminate()
-        Path(SPEAKING_FLAG).unlink(missing_ok=True)
-        self._ok({"status": "stopped"})
-
-    def _in_quiet_hours(self):
-        hour = time.localtime().tm_hour
-        in_window = hour >= QUIET_START or hour < QUIET_END
-        if not in_window:
-            return False
-        # Honor override flag if fresh (within TTL)
-        if Path(QUIET_OVERRIDE).exists():
-            age = time.time() - Path(QUIET_OVERRIDE).stat().st_mtime
-            if age < QUIET_OVERRIDE_TTL:
-                return False
-            Path(QUIET_OVERRIDE).unlink(missing_ok=True)
-        return True
-
-    def _ok(self, payload):
-        data = json.dumps(payload).encode()
-        self.send_response(200); self.end_headers(); self.wfile.write(data)
-
-    def log_message(self, *_): pass  # silence HTTP logs
-
-def synthesize_speech(text):
-    """Synthesize via local model (Kokoro) or fall back to cloud provider."""
-    # Kokoro (mlx-community/Kokoro-82M-bf16) example:
-    #   from kokoro_mlx import generate
-    #   samples, sr = generate(text, voice="bf_emma", lang_code="b", speed=0.9)
-    #   return samples_to_wav_bytes(samples, sr)
-    # Cloud fallback: ElevenLabs, OpenAI TTS, etc. -- same interface.
-    raise NotImplementedError("wire in your TTS backend here")
-
-def play_audio(audio_data):
-    """Play audio through system speakers (cancel any current playback first)."""
-    global _playback_proc
-    import tempfile, sys
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-        f.write(audio_data); fname = f.name
-    with _playback_lock:
-        if _playback_proc:
-            _playback_proc.terminate()
-        player = ["afplay", fname] if sys.platform == "darwin" else ["mpv", "--no-video", "--really-quiet", fname]
-        _playback_proc = subprocess.Popen(player)
-    _playback_proc.wait()
-
-if __name__ == "__main__":
-    server = HTTPServer((HOST, PORT), TTSHandler)
-    print(f"TTS daemon running on {HOST}:{PORT}")
-    server.serve_forever()
+def synthesize(text):
+    """Return the path of a new audio file."""
+    raise NotImplementedError("wire in your speech backend here")
 ```
 
-**Key design points from this implementation:**
+Part two decides whether to speak, and answers at once:
 
-- The Stop hook POSTs the `last_assistant_message` field (the Claude Code Stop
-  event payload shape) -- the daemon extracts text from that field.
-- Quiet hours are enforced inside the daemon, not the hook. A deliberate
-  overnight-speech override (`touch ~/.agent/voice-quiet-override`) is honored
-  for up to 10 hours; stale flags are deleted automatically.
-- Playback is cancellable: a new `/speak` request kills current playback before
-  starting the next one ("drop semantics").
-- The follow-up listen flag is written as a file containing the duration in
-  seconds; the wake-word listener polls for it separately.
+```python
+# workers/tts-daemon/server.py, second half
+def quiet_hours():
+    hour = time.localtime().tm_hour
+    if 7 <= hour < 22:
+        return False
+    try:
+        if time.time() - OVERRIDE.stat().st_mtime < 10 * 3600:
+            return False
+        OVERRIDE.unlink()        # last night's override: remove it
+    except OSError:
+        pass
+    return True
+
+def refusal():
+    if setting("voice-response", "off") != "on":
+        return "voice off"
+    if quiet_hours():
+        return "quiet hours"
+    return None if may_speak() else "presence"
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path == "/stop":
+            take_turn()
+            return self.reply(200, "stopped")
+        if self.path != "/speak":
+            return self.reply(404, "not found")
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return self.reply(400, "bad json")
+        forced = data.get("force") is True
+        text = clean(data.get("text") or data.get("last_assistant_message") or "")
+        text = text[:1500] if forced else digest(text)     # see Selective Speech
+        why_not = None if forced else refusal()
+        if why_not or not text:
+            return self.reply(200, f"skipped: {why_not or 'nothing to say'}")
+        threading.Thread(target=speak, args=(text, take_turn()), daemon=True).start()
+        self.reply(200, "speaking")
+
+    def reply(self, code, status):
+        self.send_response(code)
+        self.end_headers()
+        self.wfile.write(json.dumps({"status": status}).encode())
+
+    def log_message(self, *_):
+        pass
+
+# Put offer_followup and the clean/digest sample, both printed later, above this line.
+if __name__ == "__main__":
+    SPEAKING.unlink(missing_ok=True)     # left by a daemon that was killed
+    HTTPServer(("127.0.0.1", 7700), Handler).serve_forever()
+```
+
+**Key design points:**
+
+- **Speech runs on its own thread.** The earlier sample synthesized and played inside the
+  request on a single-threaded server, so a `/stop` or a newer reply waited until the
+  audio had ended. Here a new request cuts off the old one ("drop semantics").
+- **The ticket covers the slow part.** A reply cancelled while it is still being
+  synthesized does not start playing afterwards.
+- **"speaking" means accepted, not heard.** A synthesis failure appears in the daemon's
+  log and not in the reply. Check the pipeline by ear.
+- **The gates sit in the daemon, not the hook**, so they apply to each caller. A request
+  with `force: true` skips them.
+
+The sample leaves out the speech budget, the backend breaker and the full-length mode.
+Each is described below.
 
 ### Running the Daemon
 
@@ -210,7 +278,7 @@ Use a LaunchAgent so the daemon starts at login and survives terminal restarts:
     <string>com.your-agent.tts-daemon</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
+        <string>/path/to/tts-venv/bin/python3</string>
         <string>/path/to/your-agent/workers/tts-daemon/server.py</string>
     </array>
     <key>RunAtLoad</key>
@@ -225,56 +293,90 @@ Use a LaunchAgent so the daemon starts at login and survives terminal restarts:
 </plist>
 ```
 
+Point it at the interpreter of the daemon's own environment, which it needs for its audio
+libraries anyway. The earlier sample named macOS's `/usr/bin/python3`. That path is a
+stand-in for Apple's developer tools, and in one incident an unattended update left it
+refusing to run until a licence was accepted, which stopped more than thirty workers.
+
 ## The Stop Hook: Automatic Speech
 
-The key integration point is a Claude Code **Stop hook** that fires after every
-agent response. This hook forwards the Stop event payload (which contains the
-last assistant message) to the TTS daemon. The daemon is responsible for all
-toggle and quiet-hours logic -- the hook itself is thin:
+A Claude Code **Stop hook** fires at the end of a response. It forwards the event, which
+carries the last assistant message, to the daemon:
 
 ```bash
 #!/bin/bash
-# hooks/stop-tts.sh
-# Fires after every assistant response via Claude Code Stop hook.
-# The Stop hook receives the full Stop event as JSON on stdin.
-
-# Don't speak responses from non-voice channels (messaging, heartbeat, etc.)
-[ -f "$HOME/.agent/tts-suppress" ] && exit 0
-
-# Read the Stop event payload from stdin once, then fire-and-forget to daemon.
-# The daemon extracts last_assistant_message and handles toggle/quiet-hours.
+# hooks/stop-tts.sh -- hand the finished reply to the speech daemon
 BODY=$(cat)
 
-curl -s -X POST http://localhost:7700/speak \
-  -H "Content-Type: application/json" \
-  -d "$BODY" \
-  -o /dev/null \
-  --connect-timeout 1 \
-  --max-time 2 \
-  2>/dev/null &
+# 1. Workers carry a mark in their environment, and do not speak.
+[ -n "${AGENT_WORKER_ID:-}" ] && exit 0
 
-# Don't block the agent waiting for speech to finish.
+# 2. Honor the mute flag for 15 minutes. An older one is a missed cleanup.
+MUTE="$HOME/.agent/tts-suppress"
+if [ -f "$MUTE" ]; then
+    [ -z "$(find "$MUTE" -mmin +15 2>/dev/null)" ] && exit 0
+    rm -f "$MUTE"
+fi
+
+# 3. Speak only for the main session: the folder its transcripts are saved in.
+MAIN_DIR="$HOME/.claude/projects/your-project-folder"
+FROM=$(printf '%s' "$BODY" | python3 -c '
+import json, os, sys
+try:
+    print(os.path.dirname(json.load(sys.stdin).get("transcript_path", "")))
+except Exception:
+    print("")')
+[ -n "$FROM" ] && [ "$FROM" != "$MAIN_DIR" ] && exit 0
+
+printf '%s' "$BODY" | curl -s -X POST http://localhost:7700/speak \
+  -H "Content-Type: application/json" --data-binary @- \
+  -o /dev/null --connect-timeout 1 --max-time 2 2>/dev/null
 exit 0
 ```
 
-Register it in your `.claude/settings.json`:
+Register it in your settings file. The event holds a list of groups, and each group has
+its own inner `hooks` list. The earlier sample left out that inner list, so fix yours if
+you copied it:
 
 ```json
 {
   "hooks": {
     "Stop": [
       {
-        "type": "command",
-        "command": "bash /path/to/your-agent/hooks/stop-tts.sh"
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/your-agent/hooks/stop-tts.sh"
+          }
+        ]
       }
     ]
   }
 }
 ```
 
-The important detail: the hook runs in the background (`&`) and uses aggressive
-curl timeouts. If the TTS daemon is down the hook exits quickly and the agent
-is unaffected. Voice failure is never a blocking failure.
+If the daemon is down, the request fails within two seconds and the agent carries on.
+Voice failure is not a blocking failure.
+
+### Which Replies Deserve a Voice
+
+A hook in the user-level settings fires for each agent process on the machine, including
+headless helpers. In one incident a summarizing helper finished its job and its whole
+output, nearly ten kilobytes, was read aloud. Two filters came out of that:
+
+- **Only the main session speaks.** Step 3 above compares the transcript's folder with the
+  main session's. Checking for `$TMUX` does not work, because a helper started from the
+  session inherits it. If the event has no transcript path, the hook speaks. A helper
+  started in the main project's own folder still passes this step, which is why step 1
+  exists.
+- **Turns started by machinery stay silent.** A scheduled job, a finished background task
+  or an injected alert also produces a reply. In the source system a small worker
+  classifies each prompt as it arrives and remembers the answer for that turn. The Stop
+  hook asks it, and speaks if the worker cannot be reached.
+
+**To check:** run a headless helper from another folder with voice on and hear nothing.
+Then type a prompt and hear the reply. Do the second part too: a wrong `MAIN_DIR` silences
+the agent without an error.
 
 ## Voice Toggle System
 
@@ -282,355 +384,547 @@ Two independent toggles control voice behavior, stored as simple text files:
 
 | Toggle | File | Controls |
 |--------|------|----------|
-| Voice Response | `~/.agent/voice-response` | TTS output (speak responses) |
-| Wake Word | `~/.agent/wake-word` | Wake word listening (Porcupine) |
+| Voice Response | `~/.agent/voice-response` | Speech output |
+| Wake Word | `~/.agent/wake-word` | Wake word detection |
 
-Each file contains the text `on` or `off`. This is more explicit than a
-file-exists convention and readable by any language without ambiguity.
+Each file contains the text `on` or `off`. Test the content, not whether the file exists:
+a file that says `off` still exists.
 
 ```bash
-# Toggle voice response
-toggle_voice() {
-    local flag="$HOME/.agent/voice-response"
-    local current
-    current=$(cat "$flag" 2>/dev/null || echo "off")
-    if [[ "$current" == "on" ]]; then
+# toggle voice-response   or   toggle wake-word
+toggle() {
+    local flag="$HOME/.agent/$1"
+    if [[ "$(cat "$flag" 2>/dev/null)" == "on" ]]; then
         echo -n "off" > "$flag"
-        echo "Voice response: OFF"
     else
         echo -n "on" > "$flag"
-        echo "Voice response: ON"
     fi
-}
-
-# Toggle wake word
-toggle_wake() {
-    local flag="$HOME/.agent/wake-word"
-    local current
-    current=$(cat "$flag" 2>/dev/null || echo "off")
-    if [[ "$current" == "on" ]]; then
-        echo -n "off" > "$flag"
-        echo "Wake word: OFF"
-    else
-        echo -n "on" > "$flag"
-        echo "Wake word: ON"
-    fi
+    echo "$1: $(cat "$flag")"
 }
 ```
 
+The wake-word toggle stops detection. It does not switch off the microphone: the source
+system's listener keeps the device open so that push-to-talk responds at once, and
+discards what it reads. If you want the microphone closed, close the device.
+Turning the wake word off does not stop follow-up windows: a spoken reply can still open
+the microphone unless `voice-followup-mode` is `off`.
+
 ### Boot Defaults
 
-Both toggles reset to OFF on system reboot. Your tmux startup script handles
-this:
+Both toggles reset to OFF on system reboot, in the script that starts the agent:
 
 ```bash
-# In your auto-start script
 echo -n "off" > "$HOME/.agent/voice-response"
 echo -n "off" > "$HOME/.agent/wake-word"
 ```
 
-The operator enables voice manually when they sit down at the desk. This
-prevents the agent from speaking into an empty room after a reboot.
+This prevents the agent from speaking into an empty room after a reboot. The operator
+turns voice on when they sit down. In the source system the presence sensor can do it
+too: it turns speech output on when it recognizes the operator arriving, outside quiet
+hours, and off when they leave. It does not touch the wake word.
 
 ### Quiet Hours
 
-Even when the Voice Response toggle is ON, the daemon enforces a quiet-hours
-window (e.g., 22:00–07:00 local) where unforced speech is refused. This matters
-because the toggle is session-state that an operator might leave enabled
-overnight -- a background alert at 2am would otherwise speak aloud.
+Even when the Voice Response toggle is ON, the daemon refuses unforced speech in a
+quiet-hours window (e.g., 22:00-07:00 local). A toggle is easy to leave on overnight, and
+a background alert at 2am would otherwise speak aloud.
 
-The quiet-hours gate lives inside the daemon, not the hook. Normal responses
-are silently skipped. Deliberate escalations (urgent alerts) can bypass it with
-a `force: true` field in the POST body.
-
-A deliberate override flag (`touch ~/.agent/voice-quiet-override`) lets the
-operator allow overnight speech for a bounded window (e.g., 10 hours). The
-daemon checks the flag's mtime; stale flags are auto-deleted rather than honored
-indefinitely.
+Deliberate escalations bypass it with `force: true` in the POST body. To allow ordinary
+speech for one night, `touch ~/.agent/voice-quiet-override`. The daemon honors the flag
+for 10 hours by its age, then deletes it.
 
 ## Voice Input: Wake Word + Push-to-Talk
 
-Voice input has two modes that work independently:
+Both input modes feed one listener process, which owns the microphone. It records,
+transcribes, rejects noise, and hands the text to the session. Its shared pieces:
+
+```python
+# workers/voice/listener.py, shared pieces
+# (simplified; run only with stand-ins for the audio parts, inject and the functions you supply)
+import re
+import time
+from pathlib import Path
+
+from inject import inject
+from presence_gates import may_record
+
+STATE = Path.home() / ".agent"
+SPEAKING = STATE / "voice-speaking"
+RECORDING = STATE / "ptt-recording"
+FOLLOWUP = STATE / "voice-followup"
+RATE, FRAME = 16000, 1280        # one frame is 80 ms
+PTT_MAX_SECONDS = 180
+ARTEFACT = re.compile(r"[\W_]*|\s*(?:[(\[][^)\]]*[)\]][\s.,!?]*)+")
+
+def handle_audio(samples):
+    if len(samples) < RATE:      # under a second: a slip of the key
+        return
+    text = transcribe(samples).strip()
+    if text.lower().strip(" .,!") in ("cancel", "never mind", "nevermind"):
+        play_tone("cancel")
+    elif ARTEFACT.fullmatch(text) or len(text.split()) < 2:
+        note_reject()            # see Reject Transcription Artefacts
+    else:
+        play_tone("done")
+        inject(text)             # see Getting the Text Into the Session
+```
+
+Yours to supply: `transcribe`, `play_tone`, `note_reject`, `wake_word_on`,
+`record_until_silence`, `room_is_loud`, `loudness` (the RMS level of a frame, for example)
+and `SILENCE_LEVEL`. `play_tone` waits for the sound to end.
 
 ### Wake Word Detection
 
-Uses [Porcupine](https://picovoice.ai/platform/porcupine/) for local, offline
-wake word detection. When the wake word is heard, the system:
+The source system uses [openWakeWord](https://github.com/dscripka/openWakeWord), an
+open-source engine that runs locally, with a custom model for the agent's name. An earlier
+version of this chapter used a commercial engine that needs an access key.
 
-1. Plays a short acknowledgment tone
-2. Starts recording audio
-3. Sends audio to a speech-to-text service (Whisper API, local Whisper, etc.)
-4. Injects the transcribed text into the tmux session as if the operator typed it
+An engine gives a score for each frame. Two rules turn scores into a trigger: a
+**threshold** (0.5 here) and **patience** (three frames in a row above it). Patience
+filters the single-frame spikes that a slammed door produces.
 
 ```python
-# workers/wake-word/listener.py (simplified)
-import pvporcupine
-import pyaudio
-import struct
-from pathlib import Path
+# workers/voice/listener.py, the loop
+import numpy as np
+from openwakeword.model import Model
+from pvrecorder import PvRecorder
 
-TOGGLE_FILE = Path.home() / ".agent" / "wake-word"
-SPEAKING_FLAG = Path.home() / ".agent" / "voice-speaking"
-
-def run_listener():
-    porcupine = pvporcupine.create(
-        access_key="YOUR_PICOVOICE_KEY",
-        keyword_paths=["path/to/your-agent_wake_word.ppn"]
-    )
-    pa = pyaudio.PyAudio()
-    stream = pa.open(
-        rate=porcupine.sample_rate,
-        channels=1,
-        format=pyaudio.paInt16,
-        input=True,
-        frames_per_buffer=porcupine.frame_length
-    )
-
+def run(model_path):
+    model = Model(wakeword_models=[str(model_path)], inference_framework="onnx")
+    recorder = PvRecorder(frame_length=FRAME, device_index=-1)
+    recorder.start()
+    streak = 0
+    RECORDING.unlink(missing_ok=True)        # left over; no audio is held yet
     while True:
-        # Check toggle
-        toggle = TOGGLE_FILE.read_text().strip() if TOGGLE_FILE.exists() else "off"
-        if toggle != "on":
-            time.sleep(0.5)
+        if RECORDING.exists():
+            record_ptt(recorder)
             continue
-
-        # Echo suppression: pause during TTS playback
-        if SPEAKING_FLAG.exists():
-            time.sleep(0.1)
+        if FOLLOWUP.exists() and not is_speaking():
+            followup_window(recorder)
             continue
-
-        pcm = stream.read(porcupine.frame_length, exception_on_overflow=False)
-        pcm = struct.unpack_from("h" * porcupine.frame_length, pcm)
-
-        if porcupine.process(pcm) >= 0:
-            # Wake word detected
-            play_ack_tone()
-            text = record_and_transcribe()
-            if text:
-                inject_into_tmux(text)
+        frame = recorder.read()              # read even when the frame is unwanted
+        if is_speaking() or not wake_word_on():
+            streak = 0
+            continue
+        score = max(model.predict(np.array(frame, dtype=np.int16)).values())
+        streak = streak + 1 if score >= 0.5 else 0
+        if streak >= 3:
+            streak = 0
+            model.reset()
+            play_tone("wake")
+            handle_audio(record_until_silence(recorder))
 ```
+
+`record_until_silence` needs its own limit, so that a noisy room does not record forever.
+The source system stops after 2.5 seconds of silence or 15 seconds in total. The silence
+level depends on the microphone: measure the room, and again when the microphone or its
+settings change.
+
+Keep the engine behind one function that takes a frame and returns a score. The source
+system can switch to a second engine through a one-word file. If that engine fails to load
+or fails while running, the listener goes back to the first one.
 
 ### Push-to-Talk
 
-A simpler input mode that uses a hotkey (e.g., Caps Lock) to start recording.
-No wake word detection needed -- just hold the key, speak, release.
-
-PTT is purely an input mechanism. Whether the agent *speaks back* is still
-controlled by the Voice Response toggle. You can use PTT with voice output off
-for a "dictation" mode.
+A simpler input mode that needs no detection. A hotkey starts recording and the same key
+stops it. The hotkey process only sets or clears a flag, and the listener does the
+recording:
 
 ```python
-# workers/ptt/listener.py (simplified concept)
-from pynput import keyboard
+# workers/voice/hotkey.py: call this once per key press
+from listener import RECORDING, play_tone
+from presence_gates import may_record
+
+def on_hotkey():
+    if RECORDING.exists():
+        RECORDING.unlink(missing_ok=True)    # stopping needs no permission
+    elif may_record():
+        RECORDING.touch()
+        play_tone("start")
+    else:
+        play_tone("refused")
+```
+
+When the hotkey process starts, it leaves a flag it finds alone. Removing it would tell the
+listener to transcribe. The next press, or the length limit, ends that recording. The
+listener clears the flag once when it starts, before its loop, while it holds no audio.
+
+You can use PTT with voice output off for a "dictation" mode.
+
+### A Hard Limit on Any Recording
+
+Earlier versions of this chapter described a key you hold down. A toggle is more
+comfortable, and it has a failure that a held key does not: pressed by accident, it
+records until someone notices. In the source system that happened twice in one day.
+Minutes of household talk were recorded, transcribed, and typed into the session.
+
+So a recording has a maximum length, and passing it means something went wrong. The
+overrun is thrown away **unheard**. It is not transcribed, because the transcript is the
+harm:
+
+```python
+def record_ptt(recorder):
+    samples = []
+    while RECORDING.exists():
+        samples.extend(recorder.read())
+        if len(samples) > PTT_MAX_SECONDS * RATE:
+            RECORDING.unlink(missing_ok=True)
+            play_tone("cancel")
+            return
+    handle_audio(samples)
+```
+
+In this design, a removed flag means "the operator pressed stop". So no other process may
+tidy it away. The source system's own health check, which runs every half hour, removes
+this flag if it is over 60 seconds old. By a reading of the code, a run that lands between 60
+seconds and the limit would turn a forgotten recording into a transcript. Leave this flag
+out of any general stale-flag cleanup.
+
+**To check:** set the limit to 10 seconds, start a recording and talk past it. You should
+hear the cancel sound and find no transcript in the log or the session.
+
+### Reject Transcription Artefacts
+
+Speech models fed silence or noise return stock captions: `[music]`, `(birds chirping)`,
+a lone musical note. Typed into the session, each becomes a prompt that the agent tries to
+answer. The `ARTEFACT` pattern above drops text that is only bracketed or only symbols,
+and the word count drops single words.
+
+Several rejects close together mean the trigger is firing on noise. After three in five
+minutes, the source system looks at presence. If nobody is at the desk it turns the wake
+word off and sends a notification. If someone is there it sends a warning and keeps
+listening. A successful transcription resets the count.
+
+### Getting the Text Into the Session
+
+The transcript goes to the agent's terminal session. The earlier sample sent the text and
+Enter in one call to a loosely named session, which had three faults:
+
+- **Enter answers an open permission dialog.** A spoken phrase could approve an action
+  that was waiting for a person.
+- **tmux reads key names.** Without `-l` (literal), text that matches a key name is
+  pressed as that key.
+- **A bare session name matches by prefix.** If `agent` is missing, the text lands in
+  `agent-test`.
+
+```python
+# workers/voice/inject.py
+import subprocess
 from pathlib import Path
 
-SPEAKING_FLAG = Path.home() / ".agent" / "voice-speaking"
+# see the async relay chapter; question_open needs the two hooks described there
+from doorbell import PANE, dialog_open, question_open
 
-def on_press(key):
-    if key == keyboard.Key.caps_lock:
-        start_recording()
+def tmux(*args):
+    return subprocess.run(["/opt/homebrew/bin/tmux", *args], capture_output=True,
+                          text=True, timeout=5, check=True).stdout
 
-def on_release(key):
-    if key == keyboard.Key.caps_lock:
-        audio = stop_recording()
-        text = transcribe(audio)
-        if text:
-            inject_into_tmux(text)
+def safe_to_type():
+    """The agent is running in the pane and no dialog or question is open."""
+    if question_open():
+        return False
+    tty = tmux("display-message", "-p", "-t", PANE, "#{pane_tty}").strip()
+    if not tty:         # tmux exits 0 with an empty line when the session is missing
+        return False
+    names = subprocess.run(["ps", "-o", "comm=", "-t", tty],
+                           capture_output=True, text=True, timeout=5).stdout
+    running = any(Path(n.strip()).name in ("claude", "node") for n in names.splitlines())
+    return running and not dialog_open(tmux("capture-pane", "-p", "-t", PANE))
 
-with keyboard.Listener(on_press=on_press, on_release=on_release) as listener:
-    listener.join()
+def inject(text):
+    line = "[input: voice] " + " ".join(text.split())
+    typed = False
+    try:
+        if safe_to_type():
+            # tmux drops a bare ";" at the end of an argument, even with -l
+            keys = line[:-1] + "\\;" if line.endswith(";") else line
+            tmux("send-keys", "-t", PANE, "-l", keys)
+            typed = True
+            tmux("send-keys", "-t", PANE, "Enter")
+            return
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if typed:       # parking it as well could deliver it twice
+            print("voice text typed, Enter not confirmed", flush=True)
+            return
+    park(line)          # a flag-queue file, delivered with the next prompt
 ```
 
-### Injecting Text into tmux
+When it is not safe to type, the text goes into the flag queue. `park` is yours to write:
+have it run `flag_enqueue.py` from the [OS integration chapter](04-os-integration.md). The
+text arrives wrapped as relayed data, so the agent should show it to the operator and ask,
+not act on it as if it had been typed.
 
-Both input modes ultimately inject text into the agent's tmux session:
+The check for a running agent matters because this types words that came from a
+microphone. If the agent has exited and left a shell prompt, those words would run as a
+command. The source system's listener checks for the dialog but not for the running
+agent, and it types when it cannot read the pane. The sample is stricter on both. A
+dialog can still open between the look and the keystroke, and a half-typed draft in the
+input box would be submitted together with the spoken text. If your engine offers a real
+input channel, use it.
 
-```python
-import subprocess
+**To check:** open a permission dialog in a scratch session, speak, and confirm that the
+dialog is still waiting and the text is in the queue.
 
-def inject_into_tmux(text, session="agent"):
-    """Send transcribed text to the agent's tmux session."""
-    # Send the text as keystrokes
-    subprocess.run([
-        "tmux", "send-keys", "-t", session, text, "Enter"
-    ])
-```
+### Voice Text Is Not Proof of Who Spoke
 
-This is the simplest reliable approach. The agent sees the text exactly as if
-the operator typed it -- no special handling needed on the agent side.
+A microphone hears whoever is in the room, and the television. A transcript line, a
+speaker label or a "from" field is part of the data, not evidence of who spoke. Before the
+agent treats something as the operator's word, or tells anyone the operator said it, it
+should trace to a channel that is the operator's own: a message from their account, or a
+turn they typed. In particular, a voice transcript does not count as the yes for something
+that can't be undone.
+
+Two habits support this:
+
+- **Tag voice as voice when it is injected**, as the sample does. The source system leaves
+  a timestamp file instead, and a prompt-time hook prints the tag if the file is under ten
+  seconds old. A tag inside the text needs no hook and stays with text that was parked.
+- **Test audio says it is a test**, in its own spoken or written words. In one incident a
+  worker's test turn landed in a transcript under the operator's name, and the agent
+  answered it as if the operator had spoken.
+
+The full pattern is in [Provenance](19-provenance.md).
+
+**Speaker recognition, observe only.** You can score each capture against a voice profile
+in a separate process that does not delay the command. The source system logs the scores
+and enforces nothing, and will not until the logged data supports a threshold.
 
 ## Echo Suppression
 
-Echo suppression solves a critical problem: without it, the wake word listener
-hears the agent's own TTS output and tries to transcribe it, creating a
-feedback loop.
+Without echo suppression, the listener hears the agent's own speech and tries to
+transcribe it, creating a feedback loop. The solution is a flag file that the daemon
+manages:
 
-The solution is a flag file that the TTS daemon manages:
-
-```
-1. Agent responds with text
-2. Stop hook POSTs text to TTS daemon
-3. TTS daemon touches ~/.agent/voice-speaking
-4. TTS daemon plays audio
-5. TTS daemon removes ~/.agent/voice-speaking
-6. Wake word listener resumes
+```text
+1. Stop hook POSTs text to the daemon
+2. Daemon synthesizes, then touches ~/.agent/voice-speaking
+3. Daemon plays audio
+4. Daemon removes ~/.agent/voice-speaking
+5. Listener resumes
 ```
 
-The wake word listener checks for this flag on every audio frame:
-
-```python
-# In the wake word listener loop
-if SPEAKING_FLAG.exists():
-    time.sleep(0.1)
-    continue  # Skip processing while agent is speaking
-```
-
-This is a coarse but reliable mechanism. The flag file approach has ~100ms
-latency on check, which is fine -- you don't need millisecond precision for
-echo suppression in a voice assistant context.
+The listener checks the flag on each frame while it waits. That is accurate to about a tenth
+of a second, which is enough here. It does not check during a recording, so speech that
+plays then is recorded too. The samples leave this open. For push-to-talk, send `/stop` when
+a recording starts, and refuse unforced speech while `ptt-recording` exists and is younger
+than the recording limit.
 
 ### Edge Cases
 
-**TTS daemon crashes mid-playback.** The speaking flag stays set, blocking the
-wake word listener indefinitely. Solution: add a staleness check. If the flag
-file is older than 60 seconds, delete it and resume:
+**The daemon dies mid-playback.** The flag stays, and the listener is deaf until someone
+notices. So the listener ignores a flag that is too old, and the daemon removes any
+leftover when it starts:
 
 ```python
-import time
-
 def is_speaking():
-    if not SPEAKING_FLAG.exists():
+    try:
+        age = time.time() - SPEAKING.stat().st_mtime
+    except OSError:
         return False
-    age = time.time() - SPEAKING_FLAG.stat().st_mtime
-    if age > 60:
-        SPEAKING_FLAG.unlink(missing_ok=True)
+    if age > 150:                    # longer than the daemon's MAX_PLAY of 120
+        SPEAKING.unlink(missing_ok=True)
         return False
     return True
 ```
 
-**Multiple audio outputs.** If the system plays other audio (notifications,
-music), the wake word listener might pick those up. Porcupine is reasonably
-good at rejecting non-wake-word audio, but in noisy environments you may want
-to increase the sensitivity threshold.
+The limit has to be longer than the longest playback. The earlier sample gave up after 60
+seconds, so in a longer reply the listener would start hearing the agent while it was still
+talking. Look for other copies of the number, too. The source system's listener has it
+right, and its half-hourly health check still deletes the same flag if it is over 60 seconds
+old.
+
+**Other sounds.** The agent's own tones can be recorded as well. Raise the flag while they
+play, and let a tone clear it only if no speech is playing.
+
+**Other audio in the room.** Music or a television can trigger the wake word. Raise the
+threshold or the patience, and expect to miss more real calls in exchange.
 
 ## Follow-Up Listening
 
-A natural conversation pattern: the agent asks a question, and the operator
-answers without re-triggering the wake word. The TTS daemon handles this:
+The agent asks a question, and the operator answers without repeating the wake word. A
+file, `~/.agent/voice-followup-mode`, picks one of three behaviors:
+
+| Mode | When the microphone opens |
+|---|---|
+| `question` (default) | After a spoken reply that ends in a question, with a tone |
+| `always` | After each spoken reply. Silent, except that a question still gets the tone |
+| `off` | It doesn't |
+
+The daemon leaves a flag whose content says which kind it is:
 
 ```python
-# In the TTS daemon, after playing audio
-voice_on = TOGGLE_FILE.read_text().strip() == "on" if TOGGLE_FILE.exists() else False
-if text.strip().endswith("?") and voice_on:
-    # Signal the wake word listener to open the mic for N seconds
-    follow_up_file = Path.home() / ".agent" / "follow-up-listen"
-    follow_up_file.write_text("5")  # seconds
+# In the daemon
+def offer_followup(text):
+    mode = setting("voice-followup-mode", "question")
+    if mode == "off" or not may_record():
+        return
+    if text.rstrip().endswith("?"):
+        FOLLOWUP.write_text("question")
+    elif mode == "always":
+        FOLLOWUP.write_text("auto")
 ```
 
-The wake word listener checks for this signal:
+An open microphone is input, so the sample uses the recording gate. The source system uses
+the speaking gate's logic here and opens the window unless the sensor says "away". By the
+rule in [Two Gates, Opposite Defaults](#two-gates-opposite-defaults), the stricter one is
+the better choice.
+
+The listener opens the window. The flag's name must match on both sides. The earlier
+samples used two different names, so the signal was never seen.
 
 ```python
-follow_up = Path.home() / ".agent" / "follow-up-listen"
-if follow_up.exists():
-    seconds = int(follow_up.read_text().strip())
-    follow_up.unlink()
-    # Record for N seconds without requiring wake word
-    audio = record_for_duration(seconds)
-    text = transcribe(audio)
-    if text:
-        inject_into_tmux(text)
+# In the listener
+def followup_window(recorder):
+    age = time.time() - FOLLOWUP.stat().st_mtime
+    kind = FOLLOWUP.read_text().strip()
+    FOLLOWUP.unlink(missing_ok=True)
+    if age > 10 or not may_record():
+        return                       # an old flag, or the gate refuses
+    if kind == "question":
+        play_tone("wake")
+    recorder.stop()                  # throw away what was buffered
+    recorder.start()
+    if kind == "auto" and room_is_loud(recorder):
+        return
+    for _ in range(5 * RATE // FRAME):       # five seconds to start talking
+        if is_speaking():
+            return                   # the agent has started again
+        frame = recorder.read()
+        if loudness(frame) >= SILENCE_LEVEL:
+            handle_audio(list(frame) + list(record_until_silence(recorder)))
+            return
 ```
 
-This creates a natural conversational flow without requiring the operator to
-say the wake word after every agent question.
+**Flush the recorder first.** It keeps buffering while the listener is paused or busy, so
+without the restart the window replays the agent's own speech at high speed and closes
+early. The source system saw a five-second window close in two.
+
+**Sample the room before a silent window.** The source system listens for a little over
+half a second and skips the window if the room is loud. Otherwise a television becomes the
+answer.
+
+One trap if you limit `question` mode to exchanges that began by voice: measure from the
+end of the reply. The source system allows ten seconds from the spoken input and checks
+after the reply has played, which most exchanges will exceed.
 
 ## Selective Speech
 
-Not every agent response should be spoken. Long code blocks, file listings,
-and technical output are better left as text. The TTS daemon or the Stop hook
-can filter based on content:
+Not all of a response should be spoken. The daemon filters, so each caller gets the same
+treatment. The earlier version did this in the hook, using a variable the hook never set.
 
-```bash
-# In stop-tts.sh — skip responses that are mostly code
-CODE_LINES=$(echo "$MESSAGE" | grep -c '^\s*[{}\[\]|#/]')
-TOTAL_LINES=$(echo "$MESSAGE" | wc -l)
+### Clean, Then Digest
 
-if (( TOTAL_LINES > 0 )); then
-    CODE_RATIO=$(( CODE_LINES * 100 / TOTAL_LINES ))
-    if (( CODE_RATIO > 60 )); then
-        exit 0  # Skip — mostly code
-    fi
-fi
+First drop what makes no sense aloud: code blocks, tables, list items, paths and links.
+Then, if the rest is still long, speak the opening and the ending, and leave the middle on
+screen. The ending is the last question if there is one, because that is what needs an
+answer.
+
+```python
+SKIP = re.compile(r"[-*+] |\||---|/|\d+\. |https?://")
+# Paths under other roots are still read aloud: add the ones you use.
+URL_OR_PATH = re.compile(r"(https?://|~/|/(?:Users|home|opt|usr|etc|tmp)/)(?:\S*[^\s.,;:!?)*\"'_])?")
+
+def clean(text):
+    kept, in_code = [], False
+    for line in map(str.strip, text.splitlines()):
+        if line.startswith("```"):
+            in_code = not in_code
+        elif line and not in_code and not SKIP.match(line):
+            line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)    # keep link text
+            line = URL_OR_PATH.sub("", line)
+            kept.append(re.sub(r"[*_`#]", "", line).strip())
+    return " ".join(kept)
+
+def digest(text, cap=400):
+    if len(text) <= cap:
+        return text
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    questions = [p for p in parts if p.endswith("?")]
+    tail = (questions or parts)[-1][-cap:]
+    if parts[0].endswith(tail):
+        return parts[0][:cap]
+    return f"{parts[0][:cap - len(tail)]} ... {tail}"
 ```
 
-Or implement it on the daemon side with smarter heuristics:
+### Full Length on Request
 
-- Skip responses longer than N characters (they're probably not conversational)
-- Strip markdown formatting before speaking
-- Only speak the first paragraph of long responses
-- Never speak raw JSON, code blocks, or file paths
+A morning brief is worth hearing in full. Ask for it per request, with a field in the POST
+body, or with a one-shot flag file that the daemon deletes on use and ignores after two
+minutes. Full length does not bypass the toggle or quiet hours.
+
+A long private reading deserves a **fresh** look at who is there, not the last reading. The
+source system asks its presence sensor for a new check and waits up to 40 seconds. The
+operator confirmed: read in full. Someone else, or nobody: stay silent. No answer: fall
+back to the digest. This adds some seconds before the reading starts.
+
+Make the length cap and the playback cap agree. In the source system they don't: it accepts
+6,000 characters and stops playback after 120 seconds, so by a reading of the code a long
+report is cut off partway.
+
+### Speech Budget
+
+Gates decide whether to speak. A budget limits the damage when something loops or a huge
+output reaches the speaker. There are two parts:
+
+1. **A cap per utterance**, which applies to forced speech too.
+2. **A rolling count of characters spoken.** In the source system, 15,000 characters in 15
+   minutes trips it. Unforced speech is then refused for 30 minutes, and one notification
+   goes out. Forced speech still gets through, and still counts.
+
+Show the tripped state in the daemon's status output, or the silence will look like a bug.
+**To check:** lower the budget to a few hundred characters, send three replies, and see one
+notification and one refusal per further reply.
+
+### Short Sounds
+
+A few system sounds (attention, error, done) carry state without words. They obey the same
+toggle and quiet hours, are rate-limited per sound, and don't interrupt speech. For many
+events a sound is enough.
 
 ## TTS Suppression for Non-Voice Channels
 
-When the agent processes messages from other channels (inbound messaging,
-automated monitoring, heartbeat alerts), you don't want it speaking those
-responses aloud. Use a suppression flag:
+When the agent processes messages from other channels (inbound messaging, automated
+monitoring), you don't want it speaking those responses aloud. Use a suppression flag:
 
 ```bash
-# Before processing queued messages -- set FIRST, before any agent turn
+# Set it first, before any agent turn
 touch "$HOME/.agent/tts-suppress"
 
-# Process all messages...
+# ... process the messages ...
 
-# Remove after all messages are processed
 rm -f "$HOME/.agent/tts-suppress"
 ```
 
-The Stop hook checks this flag before sending to the TTS daemon:
+The Stop hook honors the flag for 15 minutes and deletes an older one. That expiry is new.
+As printed before, one missed cleanup muted the voice until somebody noticed, so add it if
+you copied the old hook. If a batch runs longer than 15 minutes, touch the flag again.
 
-```bash
-[ -f "$HOME/.agent/tts-suppress" ] && exit 0
-```
+Where another file already marks the work in progress, such as a pending reply that is
+cleared on sending, let the hook test that file. One flag fewer is left to clean up by
+hand. Heartbeat results should stay silent as well, unless they escalate a genuine alert.
 
-This is simpler and more reliable than trying to toggle the voice response
-setting itself -- the suppression flag is temporary and scoped to the current
-operation. It also applies to heartbeat check results, which should only produce
-voice output if they are escalating a genuine alert to the operator.
+## Showing the Toggles
 
-## Floating UI for Toggle Control
+The operator should be able to see whether voice is on, and change it, without opening the
+terminal. The source system used a small floating window for this, then retired it when a
+general status app took over. The two flag files stayed the source of truth, so the change
+needed no work in the daemon or the listener.
 
-A small floating UI element gives the operator visual feedback and quick toggle
-access without switching to the terminal:
+Whatever you build, have it read and write the same two files, and show:
 
-```
-┌─────────────────┐
-│  Agent Status    │   ← Status display (working / idle / stale)
-│  [W] [V]         │   ← Wake word and Voice toggles
-└─────────────────┘
-```
-
-This is well-suited to a small always-on-top SwiftUI app on macOS (a "pill").
-The two toggles -- [W] for wake word, [V] for voice response -- write directly
-to the same flag files the daemon reads, so the UI and daemon are always in sync
-without any IPC or state synchronization.
-
-The pill itself is display-only for most state; only the two voice toggles are
-interactive. This keeps the implementation simple: the UI just reads and writes
-the same two files covered in the toggle section above.
-
-What matters operationally:
-
-1. See whether voice is active at a glance without opening the terminal
-2. Toggle it without context-switching
-3. See when the agent is actively working vs idle
-
-The flag-file approach makes this trivially implementable in any language -- no
-shared memory, no sockets, just file reads and writes.
+1. Whether speech output and the wake word are on
+2. Whether the listener is recording right now
+3. Which speech backend is active, and whether the budget has tripped
 
 ## TTS Backend Options
 
-The architecture is provider-agnostic. The TTS daemon wraps the synthesis call,
-so swapping providers means changing one function. The recommended path is a
-local model first, with a cloud provider as fallback:
+The daemon wraps the synthesis call, so swapping providers means changing one function.
+
+**Recommended for a rebuild: a local model first, a cloud voice as fallback.** It works
+with no network, no key and no bill. The source system started that way and now runs the
+reverse, by preference for one cloud voice, with the local model as automatic fallback.
+
+The figures below are rough, and were not measured again for this revision:
 
 | Provider | Latency | Quality | Cost | Offline |
 |----------|---------|---------|------|---------|
@@ -642,16 +936,28 @@ local model first, with a cloud provider as fallback:
 | ElevenLabs | ~300ms | Excellent | ~$0.30/1K chars | No |
 
 **Kokoro** ([mlx-community/Kokoro-82M-bf16](https://huggingface.co/mlx-community/Kokoro-82M-bf16))
-is the standout local option on Apple Silicon. An 82M-parameter model running
-via MLX achieves roughly 24x realtime on an M-series chip -- latency is barely
-perceptible, it runs fully offline, and there are no per-character API costs.
-The `bf_emma` voice is natural-sounding British English. Install via `pip install
-kokoro-mlx` in a dedicated venv.
+is a good local option on Apple Silicon: an 82M-parameter model that runs offline with no
+per-character cost. The source system loads it through the `mlx-audio` package, in its own
+environment, with the `bf_emma` voice. Load the model once and warm it up, because the
+first generation is slow.
 
-A configurable backend file (e.g., `~/.agent/tts-backend` containing `"kokoro"`
-or `"elevenlabs"`) lets the daemon switch at runtime without a restart.
+A backend file (e.g., `~/.agent/tts-backend` containing `kokoro` or `elevenlabs`) lets the
+daemon switch at runtime without a restart.
 
-For STT (speech-to-text):
+### A Breaker Between Backends
+
+If the cloud voice comes first, a dead key or a lost network would add a timeout to each
+reply. So when the cloud fails **while producing audio**, speak the same reply with the
+local voice and skip the cloud for ten minutes.
+
+Do not fall back on a **playback** failure. The audio may have been cancelled on purpose,
+and a fallback would start the same reply again in another voice.
+
+Report the active voice and the last failure reason in the status output. Otherwise the
+fallback hides the fault it covers. **To check:** put a wrong key in a test copy, send two
+replies, and see both spoken locally, the second without the delay.
+
+For speech-to-text, with the same caveat about figures:
 
 | Provider | Latency | Quality | Cost | Offline |
 |----------|---------|---------|------|---------|
@@ -660,55 +966,95 @@ For STT (speech-to-text):
 | Deepgram | ~300ms | Excellent | ~$0.01/min | No |
 | macOS Dictation | ~500ms | Good | Free | Yes |
 
-A fallback chain is useful: try the local provider first, fall back to cloud
-if the local model is unavailable or too slow for the hardware.
+The source system transcribes locally with whisper.cpp and a small English model. Local is
+the better default for input: the audio stays on the machine. Rejected speech is not sent
+to the agent's model, but the source system's listener writes each transcript, rejected ones
+included, to a local log. Leave the text out of the log, or expire it. A transcript that is injected still reaches whatever model the
+agent runs on.
 
 ## Putting It All Together
 
-The full voice pipeline involves several independent components:
-
-```
+```text
 LaunchAgent
-├── TTS daemon (localhost:7700)        ← Always running
-├── Wake word listener (Porcupine)     ← Checks wake-word toggle
-└── PTT listener (hotkey)              ← Always running
+├── Speech daemon (localhost:7700)     ← Toggle, quiet hours, presence, budget
+├── Listener (owns the microphone)     ← Wake word, recording, transcription
+└── Hotkey process                     ← Presence gate, sets the recording flag
 
-Claude Code Hooks
-└── Stop hook → POST to TTS daemon     ← After every response
+Claude Code hooks
+└── Stop hook → POST to the daemon     ← Main session only
 
-Flag Files (~/.agent/)
-├── voice-response                     ← TTS output toggle (contains "on"/"off")
-├── wake-word                          ← Wake word input toggle (contains "on"/"off")
-├── voice-speaking                     ← Echo suppression (presence flag, managed by daemon)
-├── tts-suppress                       ← Temporary suppression (presence flag, managed by agent)
-├── voice-quiet-override               ← Permit overnight speech for ~10h (mtime-gated)
-└── voice-followup                     ← Follow-up mic open, contains duration in seconds
+Flag files (~/.agent/)
+├── voice-response                     ← Speech output toggle ("on"/"off")
+├── wake-word                          ← Wake word toggle ("on"/"off")
+├── voice-followup-mode                ← "question", "always" or "off"
+├── presence.json                      ← Who is at the desk, written by the sensor
+├── voice-speaking                     ← Echo suppression, set by the daemon, stale at 150 s
+├── voice-followup                     ← Open the mic once: "question" or "auto", expires after 10 s
+├── ptt-recording                      ← Recording in progress; removing it means "stop"
+├── tts-suppress                       ← Temporary mute, expires after 15 minutes
+└── voice-quiet-override               ← Permit overnight speech, expires after 10 hours
 ```
 
-Each component is simple on its own. The complexity comes from their
-interactions, which is why the flag-file coordination pattern works well -- every
-component can check state independently without IPC or shared memory.
+Each component is simple on its own. The complexity comes from their interactions, and
+flag files let each component check state without shared memory. The price is that two
+programs must agree on each name, content and age limit. Most of the faults this chapter
+corrects were disagreements of that kind.
+
+A presence sensor that has died is quiet: speech carries on and recording is refused.
+Something outside the voice pipeline should notice that its readings have stopped. See
+[Monitoring you can believe](18-monitoring.md).
+
+## If You Copied the Earlier Samples
+
+| Earlier sample | What goes wrong | Now |
+|---|---|---|
+| Daemon played audio inside the request | Stop and newer replies waited for the audio to end | [Daemon Implementation](#daemon-implementation) |
+| Hook settings without the inner `hooks` list | The entry does not have the shape the settings need | [The Stop Hook](#the-stop-hook-automatic-speech) |
+| Mute flag without an expiry | One missed cleanup mutes the voice | [The Stop Hook](#the-stop-hook-automatic-speech) |
+| Hook spoke for any session | Helpers' output is read aloud | [Which Replies Deserve a Voice](#which-replies-deserve-a-voice) |
+| Echo flag stale after 60 seconds | The listener hears long replies | [Echo Suppression](#echo-suppression) |
+| Two names for the follow-up flag | The microphone does not open | [Follow-Up Listening](#follow-up-listening) |
+| Text and Enter typed in one call | Speech can approve a pending action | [Getting the Text Into the Session](#getting-the-text-into-the-session) |
+
+## On another harness
+
+The daemon, the toggles, quiet hours, the echo flag and the listener are ordinary programs
+that don't call the model, so they should carry over with changes to names and paths. These
+parts lean on the engine:
+
+| Here | What is needed underneath | How to test it |
+|---|---|---|
+| `Stop` hook | Something hands each finished reply to the speech service without holding up the agent | With voice on, ask for one sentence and hear it once. Stop the daemon and see the next turn finish normally |
+| `last_assistant_message`, `transcript_path` | A small adapter turns the engine's event into text, session and trigger, so that only the adapter changes | Save one real event to a file and check that the adapter finds all three |
+| User-level hooks firing for helpers | A way to tell the main session from its helpers | Run a helper with voice on and hear nothing |
+| `speak` tool | The agent can ask for forced speech, by a tool or a plain HTTP call | Turn voice off, have the agent raise a test alert, and hear it |
+| Hook entry in the settings file | The adapter is registered, and seen to fire | Have it write one log line, then end one turn |
+| `tmux send-keys` into the session | An input channel into the live session, and a way to know when using it is unsafe. Prefer an API or a queue if there is one | Open an approval dialog, speak, and confirm that the dialog is unanswered |
+| `[input: voice]` tag | The agent can tell spoken input from typed input | Speak a sentence, then ask the agent how it arrived |
+
+Claude Code also has its own dictation. Its documentation says the audio is transcribed on
+the vendor's servers, and we found no speech output described there. If your engine has
+built-in voice, check where the audio goes and whether the gates in this chapter can sit
+in front of it.
+
+See [the harness map](15-harness-map.md) for per-harness detail.
 
 ## Common Pitfalls
 
-**Feedback loops.** Without echo suppression, the agent hears itself and
-responds to its own speech. This is the single most important problem to solve
-before enabling voice.
+**Feedback loops.** Without echo suppression, the agent hears itself and responds to its
+own speech. Solve this before enabling voice.
 
-**Blocking the agent.** If the Stop hook waits for TTS to complete before
-returning, the agent can't accept input during speech. Always run TTS
-asynchronously.
+**Blocking the agent.** If the Stop hook waits for speech to finish, the agent is held up
+for as long as it talks. The daemon should answer first and speak afterwards.
 
-**Stale flags.** A crash can leave flag files in inconsistent states. Add
-staleness checks and clear all flags on boot.
+**Stale flags.** A crash can leave a flag behind. Put the expiry in the code that reads the
+flag, and make it longer than the longest legitimate use.
 
-**Wake word false positives.** In noisy environments, the wake word detector
-may trigger on ambient speech. Tune sensitivity and consider adding a
-confirmation tone + short silence check before recording.
+**Wake word false positives.** Tune the threshold and the patience, and count rejects so
+that a noisy room turns the listener off instead of filling the session.
 
-**Long responses.** Speaking a 500-word response takes 2+ minutes. Consider
-truncating or summarizing for voice output, or let the operator interrupt with
-a stop command.
+**Someone else in the room.** Test the gates with another person at the desk, not only with
+yourself.
 
-**Network dependency.** Cloud TTS/STT means voice breaks when the network is
-down. A local fallback (even if lower quality) keeps the system functional.
+**Network dependency.** Cloud speech means voice breaks when the network is down. A local
+fallback, even if lower quality, keeps it working.
