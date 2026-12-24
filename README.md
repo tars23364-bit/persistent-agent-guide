@@ -43,6 +43,8 @@ Developers who are already using Claude Code and want to push it beyond single-s
 | [12](docs/12-multi-agent.md) | **Multi-Agent Patterns** | Peer agents, message broker, consent gates, dossier study mode |
 | [13](docs/13-autonomy.md) | **Autonomy & Authority** | Standing orders, authority tiers, async-commitment, the board |
 | [14](docs/14-backups.md) | **Backups & Durability** | rsync snapshots, offsite memory copy, exclusions, verification |
+| [15](docs/15-harness-map.md) | **The Harness Map** | What eight current harnesses offer for each capability, what they call it, and what is still yours to build (read from their docs on 2026-12-24) |
+| [16](docs/16-break-glass.md) | **Break Glass** | Losing the engine: holding the house steady, porting the guards, a first session on another harness, and the rebuild order |
 
 ## Diagrams
 
@@ -78,6 +80,25 @@ If you're building from scratch, the recommended order is:
 Chapters 12–14 are **advanced patterns** — reach for them only once the core system is solid. Autonomy & authority (13) and backups (14) become relevant as you let the agent act unattended; multi-agent (12) is for the rare case where a second agent earns its place. Don't build these on day one.
 
 See [Lessons Learned](docs/11-lessons-learned.md) for a more detailed build order and the reasoning behind it.
+
+## If You Are Rebuilding
+
+This guide was written on Claude Code, and chapters 01 to 14 still use its names for
+things. The patterns do not depend on it. If you are moving an existing agent to a
+different model or harness, or rebuilding one after losing access, start here instead:
+
+1. **[Break Glass](docs/16-break-glass.md)** — what to do first when the engine is
+   gone, what any engine must provide (with the test for each requirement), and the
+   order in which a rebuild has to happen.
+2. **[The Harness Map](docs/15-harness-map.md)** — which of your pieces have a
+   counterpart on the harness you are moving to, and which you carry yourself. Read
+   the guard table before anything else: what a harness does when a guard crashes is
+   the fact that most changes the port.
+3. Then the chapter for each piece, in the rebuild order chapter 16 gives.
+
+The tables behind chapter 15, with source links for every row and a verbatim quote for
+all but three, are in [`research/harness-tables-2026-12-24/`](research/harness-tables-2026-12-24/). They
+are a dated reading of documentation, not test results.
 
 ## Contributing
 
