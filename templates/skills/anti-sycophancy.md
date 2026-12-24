@@ -8,6 +8,8 @@ rather than agreement."
 
 # Anti-Sycophancy Mode
 
+<!-- Claude Code mechanism: skill frontmatter (the description triggers loading). -->
+
 A persistent agent that always agrees is worse than useless — it launders bad
 ideas back to you with a confident tone. This skill is a session-scoped switch
 that turns off the softening and turns on direct, calibrated assessment. It's
@@ -49,8 +51,7 @@ Then hold the ruleset until the session ends or the operator stands it down.
   the adversary role in a [devils-advocate](devils-advocate.md) debate, for
   example, runs with this directive active.
 - **It's a counter to a known bias.** Instruction-tuned models drift toward
-  agreement. A standing, explicit anti-sycophancy ruleset is the cheapest
-  durable correction for that drift.
+  agreement. An explicit ruleset is a cheap correction for one session.
 
 ## Anchor It to Your Persona
 

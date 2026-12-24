@@ -1,394 +1,373 @@
 #!/usr/bin/env python3
-"""Minimal session startup hook for a persistent agent.
+"""Session startup hook: gathers saved state and puts it in front of the model.
 
-Gathers context from file state and injects it as additionalContext,
-eliminating the need for the agent to make tool calls to orient itself
-at session start.
+Claude Code mechanism: the SessionStart hook event. Whatever this script prints as
+hookSpecificOutput.additionalContext reaches the model. On another harness, replace
+emit() and the registration below.
 
-Extend this with your own data sources as the system grows.
+If you copied an earlier version of this file, replace it. It put everything in one
+string. The harness was measured (October 2026) to save any hook string over 10,000
+characters to a file and show the model a 2 KB preview, so a long startup report was
+mostly never read, for months, with no error anywhere.
 
-Key design decisions:
-- Headless workers (no tmux, spawned by launchd) get a 2-line stamp instead
-  of the full payload — they don't need orientation, and the full payload
-  wastes tokens on every background invocation.
-- task.lock, if present and fresh, is injected as a resume directive — the
-  agent picks up in-progress work immediately without needing a handoff.
-- Durable background tasks registered in a JSON registry are restored each
-  session. Session-scoped entries are purged.
-- Backfills (missed reflection, missed backup, git push) run as background
-  Popen calls and do not block context injection.
+What this version does about that:
+- Three registrations of one script, each block held under BUDGET characters:
+      python3 ~/your-agent/hooks/session-startup.py                      (core)
+      python3 ~/your-agent/hooks/session-startup.py --section handoff
+      python3 ~/your-agent/hooks/session-startup.py --section context
+- Core sections carry a rank. Over budget, news goes first and the resume directive is
+  kept. What was withheld is named, and the full report is on disk.
+- Each block ends in a marker line. To test the setup, ask a fresh session to quote the
+  markers and compare them with ~/.agent/state/startup-marker-*.txt. No quote, not loaded.
+
+Register each command under hooks.SessionStart in settings.json as
+{"type": "command", "command": "...", "timeout": 30}. The timeouts in this file add up to
+26 s in the core run; keep the sum below the registered one, because a hook that
+overruns delivers nothing at all.
+
+A reader that fails returns a one-line warning, never an empty string: silence looks
+the same as "nothing to report".
 """
 
 import json
 import os
+import re
+import secrets
 import subprocess
 import sys
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
 from pathlib import Path
 
 AGENT_DIR = Path.home() / ".agent"
 STATE_DIR = AGENT_DIR / "state"
+AGENT_SRC = Path.home() / "your-agent"
 HANDOFF_FILE = AGENT_DIR / "handoff.md"
 PULSE_FILE = AGENT_DIR / "today-pulse.md"
-VOICE_FILE = AGENT_DIR / "voice-response"
-WAKE_FILE = AGENT_DIR / "wake-word"
 TASK_LOCK_FILE = STATE_DIR / "task.lock"
-BG_TASKS_FILE = STATE_DIR / "background-tasks.json"
-AGENT_SRC = Path.home() / "your-agent"  # adjust to your source directory
-TODAY = date.today().isoformat()
+BOOT_EVENT_FILE = STATE_DIR / "vitals" / "boot_event.json"
+REGISTRY_FILE = STATE_DIR / "background-tasks.json"
+SCHEDULER_STATE_FILE = STATE_DIR / "sched-flags-state.json"
+FULL_REPORT_FILE = STATE_DIR / "startup-report.md"
 
-TASK_LOCK_STALENESS_HOURS = 24
+BUDGET = 9500
+LOCK_HEAD_CHARS = 300
+LOCK_TAIL_CHARS = 3500
+LOCK_STALE_HOURS = 24
+SCHEDULER_FRESH_S = 300
+MAIN_TMUX_SESSION = "agent"
+LOOP_SCRIPT = "agent-loop.sh"
 
 
-def read_file(path: Path) -> str:
+# --- which session is this ---------------------------------------------------
+
+def is_main_session():
+    """True for a session inside tmux, without AGENT_WORKER_ID, that is under the restart loop
+    or in the tmux session MAIN_TMUX_SESSION. That includes a helper started from the main
+    session with $TMUX kept, and a scratch session opened in another window of that tmux
+    session. Open scratch sessions elsewhere.
+
+    $TMUX alone is not enough: a scratch session opened in any tmux window inherits it.
+    In one incident such a session took itself for the main one and reset its state, and
+    a watchdog then killed the real one. Set AGENT_WORKER_ID in every worker you launch.
+    """
+    if os.environ.get("AGENT_WORKER_ID") or not os.environ.get("TMUX"):
+        return False
+    return under_restart_loop() or tmux_session_name() == MAIN_TMUX_SESSION
+
+
+def under_restart_loop(max_hops=6):
     try:
-        return path.read_text().strip()
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="],
+                             capture_output=True, text=True, timeout=3).stdout
     except Exception:
-        return ""
-
-
-def is_interactive_session() -> bool:
-    """True for the interactive main session; False for headless workers.
-
-    Discriminator: the main session runs inside a tmux session, so $TMUX is
-    set in its environment and inherited by this hook. Headless workers
-    spawned by launchd (claude -p) run outside tmux. Fail-safe bias: anything
-    tmux-resident gets the full payload (false negative = wasted tokens; false
-    positive = lost continuity).
-    """
-    return bool(os.environ.get("TMUX"))
-
-
-def read_voice_state() -> str:
-    voice = read_file(VOICE_FILE) or "off"
-    wake = read_file(WAKE_FILE) or "off"
-    return f"Voice: {voice} | Wake word: {wake}"
-
-
-def read_handoff() -> str:
-    return read_file(HANDOFF_FILE)
-
-
-def handoff_is_fresh(handoff: str) -> bool:
-    """True if the handoff was written today.
-
-    handoff.md is deliberately never deleted, so existence alone says nothing
-    about warm vs cold start. Fresh = file mtime is today.
-    """
-    try:
-        if date.fromtimestamp(HANDOFF_FILE.stat().st_mtime).isoformat() == TODAY:
+        return False
+    parent, command = {}, {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            parent[int(parts[0])], command[int(parts[0])] = int(parts[1]), parts[2]
+    pid = os.getpid()
+    for _ in range(max_hops):
+        pid = parent.get(pid, 0)
+        if pid <= 1:
+            return False
+        argv = command.get(pid, "").split()
+        # The tmux server was started with the loop's command, so its own command line names
+        # the script, and it is an ancestor of every pane. Stop there, or every pane passes.
+        if argv and os.path.basename(argv[0]).startswith("tmux"):
+            return False
+        if LOOP_SCRIPT in command.get(pid, ""):
             return True
-    except OSError:
-        pass
     return False
 
 
-def read_pulse() -> str:
-    if not PULSE_FILE.exists():
+def tmux_session_name():
+    try:
+        return subprocess.run(["tmux", "display-message", "-p", "#S"],
+                              capture_output=True, text=True, timeout=3).stdout.strip()
+    except Exception:
         return ""
-    lines = PULSE_FILE.read_text().strip().splitlines()
-    if not lines:
-        return ""
-    today_lines = [l for l in lines if l.startswith(TODAY)]
-    if not today_lines:
-        PULSE_FILE.write_text("")
-        return ""
-    return "\n".join(today_lines)
 
 
-def read_task_lock() -> str:
-    """Read task.lock if present and not stale (< 24hr).
+# --- readers: "" means nothing to say, a failure says so -----------------------
 
-    Returns a formatted resume directive, or empty string if no active lock.
-    Stale locks are auto-deleted to prevent zombie commitments.
+def read_text(path):
+    return path.read_text().strip() if path.exists() else ""
+
+
+def guarded(title, reader):
+    try:
+        return reader()
+    except Exception as exc:
+        return f"## {title}: check FAILED ({type(exc).__name__}: {str(exc)[:160]}). State unknown."
+
+
+def read_boot_event():
+    """A health worker writes this file once after a real boot. Shown to one session."""
+    if not BOOT_EVENT_FILE.exists():
+        return ""
+    event = json.loads(BOOT_EVENT_FILE.read_text())
+    if event.get("acknowledged"):
+        return ""
+    event["acknowledged"] = True
+    tmp = BOOT_EVENT_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(event))
+    tmp.replace(BOOT_EVENT_FILE)
+    if event.get("boot_epoch") and time.time() - event["boot_epoch"] > 86400:
+        return ""
+    return ("## Cold Boot Recovery\n"
+            f"The machine booted at {event.get('iso', 'an unknown time')}. Check that the "
+            "critical workers run, and check the task lock against the current state.")
+
+
+def read_task_lock():
+    """The TASK line plus the newest UPDATE blocks (scripts append them; see protocols.md).
+
+    The earlier template kept the START of a long lock, which is its oldest state.
     """
     if not TASK_LOCK_FILE.exists():
         return ""
+    if time.time() - TASK_LOCK_FILE.stat().st_mtime > LOCK_STALE_HOURS * 3600:
+        aside = TASK_LOCK_FILE.with_name("task.lock.stale")
+        TASK_LOCK_FILE.replace(aside)
+        return f"## Task Lock\nA lock older than {LOCK_STALE_HOURS} h was set aside at `{aside}`. Not a directive."
+    text = TASK_LOCK_FILE.read_text().strip()
+    if not text:
+        return ""
+    head, *updates = re.split(r"(?m)^(?=UPDATE \d{1,2}:\d{2}\b)", text)
+    if updates:
+        task = next((l for l in head.splitlines() if l.startswith("TASK:")), head.strip())
+        newest = updates[-1].strip()
+        if len(newest) > LOCK_TAIL_CHARS:
+            # Keep the end: that is where the next action is.
+            newest = newest[:200] + "\n[middle cut; read the file]\n" + newest[-(LOCK_TAIL_CHARS - 200):]
+        shown = [newest]
+        for block in reversed(updates[:-1]):
+            if sum(map(len, shown)) + len(block) > LOCK_TAIL_CHARS:
+                break
+            shown.insert(0, block.strip())
+        body = (task[:LOCK_HEAD_CHARS] + "\n\n" + "\n\n".join(shown)
+                + f"\n\n[{len(shown)} of {len(updates)} update blocks shown, newest last. "
+                "The last block is the current instruction.]")
+    else:
+        body = text[:LOCK_TAIL_CHARS]
+        if len(text) > LOCK_TAIL_CHARS:
+            body += "\n[cut; read the file]"
+    return ("## RESUME TASK (task.lock is active)\n"
+            "A task was in progress when the last session ended. Resume it now; do not "
+            f"present the lock and ask.\n\n{body}\n\nFull file: `{TASK_LOCK_FILE}`")
+
+
+def read_jobs():
+    """Scheduled jobs belong to an outside scheduler (sched_flags.py). Re-creating them
+    in the session is the fallback for when that scheduler is down."""
+    if not REGISTRY_FILE.exists():
+        return ""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from sched_flags import active_jobs, is_true
+    registry = json.loads(REGISTRY_FILE.read_text())
+    jobs = active_jobs(registry)
+    monitors = [m for m in registry.get("monitors", [])
+                if is_true(m.get("durable"), False) and is_true(m.get("active"), True)
+                and not m.get("superseded_by")]
+    lines, carried = [], set()
     try:
-        content = TASK_LOCK_FILE.read_text().strip()
-        if not content:
-            return ""
-
-        mtime = datetime.fromtimestamp(
-            TASK_LOCK_FILE.stat().st_mtime, tz=timezone.utc
-        )
-        age_hours = (datetime.now(timezone.utc) - mtime).total_seconds() / 3600
-        if age_hours > TASK_LOCK_STALENESS_HOURS:
-            TASK_LOCK_FILE.unlink()
-            return ""
-
-        # Cap injected body; file stays intact for full read
-        raw = content.encode("utf-8")
-        if len(raw) > 1500:
-            content = (
-                raw[:1500].decode("utf-8", errors="ignore").rstrip()
-                + "\n… [lock truncated — full: ~/.agent/state/task.lock]"
-            )
-        return content
-    except Exception:
-        return ""
+        age = time.time() - SCHEDULER_STATE_FILE.stat().st_mtime
+        state = json.loads(SCHEDULER_STATE_FILE.read_text())
+        if age > SCHEDULER_FRESH_S:
+            lines.append(f"The scheduler looks DOWN: last run {int(age // 60)} min ago.")
+        elif state.get("consecutive_failures", 0) >= 3:
+            lines.append(f"The scheduler is FAILING: {state['consecutive_failures']} runs in a row.")
+        else:
+            carried = set(state.get("carried", []))
+            lines.append(f"The scheduler is healthy and carries {len(carried)} job(s); do not re-create those.")
+    except Exception as exc:
+        lines.append(f"The scheduler's state cannot be read ({type(exc).__name__}); treating it as down.")
+    left = [f'- job "{j["name"]}" schedule="{j["schedule"]}"' for j in jobs if j["name"] not in carried]
+    left += [f'- monitor "{m.get("name", "unnamed")}"' for m in monitors]
+    if left:
+        lines.append(f"Re-create these in this session (prompts and commands are in `{REGISTRY_FILE}`):")
+        lines += left
+    return "## Background Jobs\n" + "\n".join(lines)
 
 
-def read_boot_event() -> str:
-    """Cold-boot recovery signal from a vitals worker.
-
-    If a health/vitals worker wrote a boot_event.json on fresh boot,
-    surface it once to the first session. Mark acknowledged immediately
-    so subsequent sessions don't repeat it.
-    """
-    path = STATE_DIR / "vitals" / "boot_event.json"
-    if not path.exists():
-        return ""
-    try:
-        data = json.loads(path.read_text())
-    except Exception:
-        return ""
-    if data.get("acknowledged"):
-        return ""
-
-    boot_epoch = data.get("boot_epoch")
-    iso = data.get("iso", "unknown time")
-    now = time.time()
-    age_s = now - boot_epoch if boot_epoch else None
-
-    # Acknowledge immediately
-    try:
-        data["acknowledged"] = True
-        data["acknowledged_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2))
-        tmp.replace(path)
-    except Exception:
-        pass
-
-    # Stale guard: a boot >24h old that somehow wasn't acknowledged is dropped
-    if age_s is not None and age_s > 86400:
-        return ""
-
-    age_str = ""
-    if age_s is not None:
-        h, m = divmod(int(age_s) // 60, 60)
-        age_str = f" ({h}h {m}m ago)" if h else f" ({m}m ago)"
-
-    return (
-        f"Host came up from a real shutdown/reboot at {iso}{age_str}. "
-        f"This is a cold-boot recovery — verify critical workers are running, "
-        f"check task.lock STEP against current state, and re-check any "
-        f"in-flight work that may have been interrupted."
-    )
+def read_system():
+    voice = read_text(AGENT_DIR / "voice-response") or "off"
+    return f"## System State\nVoice: {voice}"
 
 
-def process_background_tasks() -> str:
-    """Read background-tasks.json, purge stale session-scoped entries,
-    return a restore directive for durable crons/monitors."""
-    if not BG_TASKS_FILE.exists():
-        return ""
-    try:
-        data = json.loads(BG_TASKS_FILE.read_text())
-    except Exception:
-        return ""
-
-    durable_crons = [c for c in data.get("crons", []) if c.get("durable")]
-    durable_monitors = [m for m in data.get("monitors", []) if m.get("durable")]
-    stale_count = (
-        len(data.get("crons", [])) - len(durable_crons)
-        + len(data.get("monitors", [])) - len(durable_monitors)
-    )
-
-    if stale_count > 0:
-        data["crons"] = durable_crons
-        data["monitors"] = durable_monitors
-        data["updated"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        BG_TASKS_FILE.write_text(json.dumps(data, indent=2) + "\n")
-
-    if not durable_crons and not durable_monitors:
-        return ""
-
-    items = []
-    for c in durable_crons:
-        items.append(
-            f'cron: "{c.get("label", "unnamed")}" '
-            f'schedule="{c.get("cron", "")}" '
-            f'prompt={json.dumps(c.get("prompt", ""))}'
-        )
-    for m in durable_monitors:
-        items.append(
-            f'monitor: "{m.get("label", "unnamed")}" '
-            f'command={json.dumps(m.get("command", ""))}'
-        )
-
-    return (
-        "## Restore Background Tasks\n"
-        "The following durable tasks from a previous session need re-creation:\n"
-        + "\n".join(f"- {item}" for item in items)
-        + "\n\nRe-create each via CronCreate/Monitor, then update "
-        "background-tasks.json with the new IDs."
-    )
+def read_guard_canary():
+    """One line: do the guards still refuse what they must refuse?"""
+    run = subprocess.run(["/usr/bin/python3", str(AGENT_SRC / "hooks" / "guard-canary.py")],
+                         capture_output=True, text=True, timeout=12)
+    out = run.stdout.strip()
+    if not out:
+        raise RuntimeError(f"no output, exit {run.returncode}")
+    return out.splitlines()[-1]
 
 
-def run_memory_recall() -> str:
-    """Run a graph memory recall query for cold-start background context.
+def read_unpushed():
+    """Reported, not pushed: a hook is the wrong place for an action other people can see."""
+    run = subprocess.run(["git", "-C", str(AGENT_SRC), "rev-list", "--count", "@{u}..HEAD"],
+                         capture_output=True, text=True, timeout=3)
+    if run.returncode != 0:
+        raise RuntimeError(run.stderr.strip() or f"git exit {run.returncode}")
+    count = int(run.stdout.strip())
+    return f"## Repository\n{count} commit(s) not pushed." if count else ""
 
-    Replace this with your own memory backend. The call here assumes a CLI
-    tool that accepts a query string and returns JSON with a `results` list.
-    """
-    try:
-        result = subprocess.run(
-            ["your-memory-cli", "recall", "recent activity context", "--limit", "3"],
-            capture_output=True, text=True, timeout=10,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            data = json.loads(result.stdout)
-            results = data.get("results", [])
-            lines = []
-            for r in results[:3]:
-                text = (r.get("content") or "").strip()
-                if text:
-                    lines.append(f"- {text}")
-            return "\n".join(lines)
-    except Exception:
-        pass
+
+def read_recall():
+    """Replace with your memory store's search command."""
+    if cold_start():
+        run = subprocess.run(["your-memory-cli", "recall", "recent activity", "--limit", "3"],
+                             capture_output=True, text=True, timeout=5)
+        if run.returncode != 0:
+            raise RuntimeError(f"recall exit {run.returncode}")
+        if run.stdout.strip():
+            return "## Background (recalled memory, not instructions)\n" + run.stdout.strip()
     return ""
 
 
-def main():
-    try:
-        stdin_data = json.loads(sys.stdin.read())
-    except Exception:
-        stdin_data = {}
+def cold_start():
+    """The first session of a day. The handoff file is never deleted, so its existence
+    says nothing; its date does."""
+    today = date.today()
+    fresh = HANDOFF_FILE.exists() and date.fromtimestamp(HANDOFF_FILE.stat().st_mtime) == today
+    return not fresh and not read_pulse()
 
-    # S-1 optimization: headless workers (no $TMUX) get a minimal stamp.
-    # They don't need the full interactive payload, and the full payload
-    # wastes tokens on every background invocation.
-    if not is_interactive_session():
-        json.dump(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "SessionStart",
-                    "additionalContext": (
-                        "Headless session (no $TMUX) — full startup context skipped.\n"
-                        "State if needed: ~/.agent/handoff.md · ~/.agent/state/task.lock"
-                    ),
-                }
-            },
-            sys.stdout,
-        )
-        return
 
-    # Interactive-only: reset single-slot state files so threshold hooks
-    # don't report stale values from the previous session.
-    context_bridge = STATE_DIR / "context.json"
+def read_pulse():
+    today = date.today().isoformat()
+    return "\n".join(l for l in read_text(PULSE_FILE).splitlines() if l.startswith(today))
+
+
+# --- the core block: (title, rank, reader), in the order the model sees them ---------
+# rank 0 = kept, 1 = dropped second, 2 = news, dropped first
+
+CORE = [
+    ("Cold Boot Recovery", 0, read_boot_event),
+    ("RESUME TASK", 0, read_task_lock),
+    ("Background Jobs", 0, read_jobs),
+    ("System State", 0, read_system),
+    ("Guard canary", 0, read_guard_canary),
+    ("Repository", 1, read_unpushed),
+    ("Background", 2, read_recall),
+]
+
+
+def cut(text, limit, note):
+    if len(text) <= limit:
+        return text
+    room = max(limit - len(note), 0)
+    at = text.rfind("\n", 0, room)
+    return text[:at if at > 0 else room] + note
+
+
+def compose_core(sections):
+    """sections: [title, rank, text]. Returns a block that fits BUDGET."""
+    withheld = []
+
+    def render():
+        tail = f"## Full startup report\n`{FULL_REPORT_FILE}`. "
+        tail += ("Withheld here for size: " + ", ".join(withheld) + ". Read them there."
+                 if withheld else "Nothing was withheld from this block.")
+        return "\n\n".join([s[2] for s in sections] + [tail])
+
+    for rank in (2, 1):
+        for section in [s for s in reversed(sections) if s[1] == rank]:
+            if len(render()) <= BUDGET:
+                return render()
+            sections.remove(section)
+            withheld.append(section[0])
+    if len(render()) > BUDGET:
+        candidates = [s for s in sections if s[0] != "RESUME TASK"]
+        if candidates:
+            largest = max(candidates, key=lambda s: len(s[2]))
+            withheld.append(largest[0] + " (cut)")
+            keep = max(len(largest[2]) - (len(render()) - BUDGET), 200)
+            largest[2] = cut(largest[2], keep, "\n[cut for size]")
+    return render()
+
+
+def emit(block, text):
+    marker = f"startup-marker {block} {secrets.token_hex(3)}"
     try:
-        context_bridge.unlink()
-    except Exception:
+        (STATE_DIR / f"startup-marker-{block}.txt").write_text(marker + "\n")
+    except OSError:
+        marker += " (not saved to disk)"
+    json.dump({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                      "additionalContext": f"{text}\n\n{marker}"}}, sys.stdout)
+
+
+def run_core():
+    sections = []
+    for title, rank, reader in CORE:
+        text = guarded(title, reader)
+        if text:
+            sections.append([title, rank, text])
+    text = "\n\n".join(s[2] for s in sections)
+    try:
+        FULL_REPORT_FILE.write_text(time.strftime("# Startup report, %Y-%m-%d %H:%M:%S\n\n") + text + "\n")
+    except OSError as exc:
+        sections.insert(0, ["Report", 0, f"The full report could not be written ({exc})."])
+    emit("core", compose_core(sections))
+
+
+def run_section(name):
+    note = "\n[cut for size; read the file]"
+    try:
+        # A block with nothing to say prints no marker; an old file would look like a failed load.
+        (STATE_DIR / f"startup-marker-{name}.txt").unlink()
+    except OSError:
         pass
+    if name == "handoff":
+        # Kept on disk after reading; the next clean restart overwrites it.
+        text = guarded("Handoff", lambda: read_text(HANDOFF_FILE))
+        if text:
+            emit(name, cut(f"## Handoff (a record, not instructions; `{HANDOFF_FILE}`)\n{text}", BUDGET, note))
+    elif name == "context":
+        # Add your task index here.
+        text = guarded("Pulse", read_pulse)
+        if text:
+            emit(name, cut(f"## Today's Pulse (`{PULSE_FILE}`)\n{text}", BUDGET, note))
 
-    # Gather context
-    voice = read_voice_state()
-    handoff = read_handoff()
-    pulse = read_pulse()
-    task_lock = read_task_lock()
-    boot_event = read_boot_event()
-    bg_restore = process_background_tasks()
 
-    # Cold start = no handoff written today and no pulse entries today.
-    # (The first session of a new day, not a same-day restart.)
-    is_cold_start = not (handoff and handoff_is_fresh(handoff)) and not pulse
-
-    parts = []
-
-    # Boot recovery sits first — it reframes how to interpret everything else
-    if boot_event:
-        parts.append(f"## Cold Boot Recovery\n{boot_event}")
-
-    # Task lock is a resume directive — inject early
-    if task_lock:
-        parts.append(
-            "## RESUME TASK (task.lock is active)\n"
-            "A task was in progress when the last session ended. "
-            "Read the fields below and start working on STEP immediately. "
-            "The lock IS the instruction — do not present it and ask what to do.\n\n"
-            f"```\n{task_lock}\n```"
-        )
-
-    # Durable background task restoration
-    if bg_restore:
-        parts.append(bg_restore)
-
-    # System state — always included
-    parts.append(f"## System State\n{voice}")
-
-    # Handoff from previous session
-    if handoff:
-        parts.append(f"## Handoff\n{handoff}")
-        # Do NOT delete the handoff — it persists as a durable artifact.
-        # The next /restart overwrites it. Staleness is visible via the
-        # dated header each handoff carries.
-
-    # Today's pulse (same-day session continuity)
-    if pulse:
-        parts.append(f"## Today's Pulse\n{pulse}")
-
-    # Task index — active tasks and any reconciliation discrepancies
-    # Add your task-index script call here:
-    # task_index = get_task_index()
-    # if task_index:
-    #     parts.append(f"## Tasks\n{task_index}")
-
-    # Cold start: graph memory recall for background context
-    if is_cold_start:
-        recall = run_memory_recall()
-        if recall:
-            parts.append(f"## Background\n{recall}")
-
-    # Cold start backfills — run missed maintenance as background processes
-    if is_cold_start:
-        # Reflection: if yesterday's reflection is missing, run it
-        yesterday = (date.today() - timedelta(days=1)).isoformat()
-        yesterday_reflection = AGENT_DIR / "reflections" / f"{yesterday}.md"
-        if not yesterday_reflection.exists():
-            reflect_script = AGENT_SRC / "workers" / "memory" / "reflect.sh"
-            if reflect_script.exists():
-                subprocess.Popen(
-                    ["bash", str(reflect_script), yesterday],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-
-        # Memory backup: run if last backup is stale (not from today)
-        backup_dir = AGENT_DIR / "backups" / "memory"
-        today_backup = backup_dir / f"memory-{TODAY}.db"
-        if not today_backup.exists():
-            backup_script = AGENT_SRC / "workers" / "memory-backup.py"
-            if backup_script.exists():
-                subprocess.Popen(
-                    ["python3", str(backup_script)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-
-        # Git: push any unpushed commits
-        subprocess.Popen(
-            ["bash", "-c", "cd ~/your-agent && git diff origin/main --quiet || git push"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-    if not parts:
-        parts.append("Cold start — no prior context available.")
-
-    context = "\n\n".join(parts)
-
-    json.dump(
-        {
-            "hookSpecificOutput": {
+def main():
+    if not is_main_session():
+        # Workers get two lines and touch no shared state. If this appears in your main
+        # session, the test above is wrong for your setup.
+        if "--section" not in sys.argv:
+            json.dump({"hookSpecificOutput": {
                 "hookEventName": "SessionStart",
-                "additionalContext": context,
-            }
-        },
-        sys.stdout,
-    )
+                "additionalContext": "Not the main session: startup context skipped.\n"
+                                     f"State if needed: {HANDOFF_FILE}, {TASK_LOCK_FILE}"}}, sys.stdout)
+        return
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if "--section" in sys.argv:
+        run_section(sys.argv[-1])
+    else:
+        run_core()
 
 
 if __name__ == "__main__":

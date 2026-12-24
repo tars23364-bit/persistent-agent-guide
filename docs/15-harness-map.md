@@ -175,10 +175,11 @@ This is the row that decides whether your safety rules are mechanisms or sentenc
 **Still yours:** a statement of what must never happen, expressed as deny rules and
 guards that hold in the most permissive mode you ever run. Headless and scheduled
 runs are where a permissive default bites, because nobody is watching. The answer
-the source system has moved to (the write-up arrives with the next revision of chapter
-12) is a worker whose per-run grant is its whole permission:
-anything outside is refused on the spot and reported, and no approval dialog can
-exist.
+the source system has moved to (chapter 12) is a worker whose per-run grant is its
+whole permission:
+a call outside it is refused on the spot and reported (chapter 12 lists what such a
+grant was seen not to wall), and a call that would have raised a dialog is refused
+too.
 
 ### 6. Skills, commands and plugins (chapter 07)
 
@@ -207,7 +208,7 @@ skill ever ran. Scan before you install (the quarantine-scout template is one wa
 | Hermes Agent | `delegate_task`, background, ten at once; children cannot write memory or send messages; results carry a `checks` record built from tool results |
 | OpenClaw | Background sub-agents with their own session, model, tools and sandbox; scripted fan-out |
 
-**Still yours:** the contract (also arriving in chapter 12's next revision). A brief
+**Still yours:** the contract (chapter 12). A brief
 that names what the worker owns, the artifact
 path, numbered yes/no checks written before the work starts, and an exit clause; and
 the habit of grading the artifact, not the worker's summary. Hermes's `checks` record
@@ -266,10 +267,10 @@ true if a mechanism was attached in the same turn (chapter 13). Hermes's split b
 message came from. It does not tell the agent how far to trust what the message
 says, and it says nothing about text that arrives *inside* a trusted turn: a quoted
 email, a web page, a peer agent's report, a transcript line with a name on it. The
-pattern this guide is moving to is mechanical (chapters 06 and 08 still describe it as
-a habit; treat this paragraph as the newer advice): outside text is wrapped as data by the code
-that injects it, a speaker label is itself data, and anything acted on as the
-operator's word resolves to a record in a channel that is theirs. One harness's docs
+pattern this guide describes is part code and part rule (chapters 08 and 19): the code
+that injects outside text wraps it as data; by rule, a speaker label is itself data, and
+anything acted on as the operator's word resolves to a record in a channel that is theirs.
+Commands that send or pay should check that record in code. One harness's docs
 note that anyone on a channel's allowlist can approve tool use if the channel relays
 permissions. Decide deliberately what an inbound message is allowed to authorize.
 
@@ -350,16 +351,15 @@ read. That is a statement about what we read, not proof of absence, and there ar
 near-counterparts worth knowing: one project's standing-orders page teaches execute,
 verify, report; one harness reports the outcome of every guard chain; one returns a
 checks record with a subagent's result and separates "ran" from "delivered" for
-scheduled jobs. Not all of the items below are written up in chapters 01 to 14 yet:
-the verification and monitoring rules are practices of the source system that the
-next revision of this guide adds.
+scheduled jobs. The verification rules are written up in chapter 17 and the
+monitoring rules in chapter 18.
 
 - **Verification as a rule.** "Verified" means a check ran and its output is in
   hand; identifiers, quantities and names are never written from memory; a negative
   read through one channel is "unreachable from here", not "it is down".
 - **Monitoring that cannot lie.** A probe prints one token on every path and its exit
-  code answers only "did I run"; a check that could not run says so; every in-process
-  alarm has a reader outside the process.
+  code answers only "did I run"; a check that could not run says so; an in-process
+  alarm on a job that matters has a reader outside the process.
 - **Authority that flows one way.** Standing orders the agent can read and not grant
   itself, tiers by reversibility, and a board for what can wait. (One always-on
   project's docs do teach a standing-orders pattern in its instruction file; the

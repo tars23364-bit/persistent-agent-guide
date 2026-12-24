@@ -148,8 +148,7 @@ Two fixes, and you want both:
    guard does not quietly become a parking lot.
 
 Better still, stop typing into panes at all and have writers put messages in a queue
-the session reads. Chapter 04 still shows the typing form; treat it as superseded by
-this section.
+the session reads. Chapter 04 describes the queue.
 
 ### A park mark the health check honours, with its own dead-man
 
@@ -169,9 +168,10 @@ strict rules:
 ### Tell the humans who is left waiting
 
 The page should list, for the person reading it, what keeps working and what stops,
-and above all **who is now writing into silence**: everyone who texts the agent, any
-chat or notes channel, mail to the agent's address, a peer agent's requests. Nothing
-is deleted, and nothing tells them.
+where the backup key and the cloud and git sign-ins are kept (chapter 14), and above
+all **who is now writing into silence**: everyone who texts the agent, any chat or
+notes channel, mail to the agent's address, a peer agent's requests. Nothing is
+deleted, and nothing tells them.
 
 An automatic reply with no model in it ("the agent is offline; its operator knows") is
 cheap to build. Whether it goes out is the operator's decision, not the agent's,
@@ -202,7 +202,8 @@ Two rules make the generator trustworthy:
 
 1. **A guard the port table does not know fails the build.** Otherwise a guard added
    next month is silently missing from the kit, and the break-glass session comes up
-   without it.
+   without it. The generator has to tell a guard from another hook to do this; the source
+   system's goes by the script's name.
 2. **The first thing the new session does is confirm it can see the instruction
    block.** If it cannot, the hooks did not run; the page tells the person to stop and
    not ask it to do anything in that state.
@@ -330,9 +331,11 @@ Two options that look attractive and deserve a cold reading:
 
 ## Rebuilding from Nothing: The Order
 
-If you are standing up a persistent agent for the first time, or again after a loss,
-this is the order in which the pieces earn their place. Each step names the test that
-proves it.
+If you are standing up a persistent agent for the first time, or again after a loss
+with nothing to restore, this is the order in which the pieces earn their place. Steps
+1 to 6 name the test that proves them. If an agent existed before and its files survive,
+on the machine or in a backup, follow the README's "If You Are Rebuilding" instead: there
+the guards are ported and seen to refuse before the instructions are loaded.
 
 1. **Identity and rules, loaded.** The boot file and rule files (chapter 01). Test: a
    fresh session quotes a marker line from each file you call always-loaded. No quote,
@@ -341,10 +344,9 @@ proves it.
    and so a message is known to be theirs (chapter 06). Test: a message from a
    wrong sender is treated as data.
 3. **Guards before autonomy.** Pre-action hooks for the things that must not happen,
-   failing closed, with a canary at session start (chapter 08 covers hooks; the
-   fail-closed switch and the canary are described here and in chapter 15, and where
-   chapter 08 prefers warnings over blocks for unattended runs, treat this chapter as
-   the newer advice for guards). Test: the
+   failing closed, with a canary at session start (chapter 08 covers the guards, the
+   fail-closed switch and the canary; chapter 15, section 4, compares harnesses).
+   Until they have been seen to refuse, approve each call yourself. Test: the
    canary, plus one deliberately broken guard.
 4. **Memory: read before write.** Recall first; then a single, verified write path
    (chapter 02). Test: a written fact is recalled by a later session through a
@@ -361,8 +363,15 @@ proves it.
 9. **Workers** (chapter 12), then backups (chapter 14) before the state is
    worth losing, then voice and the rest as wanted.
 
+The README's first-build list puts backups earlier, with memory. Where the two orders
+differ on backups, follow the README.
+
 Steps 1 to 5 are the floor. An agent missing any of them is either unsteerable,
 unsafe or blind.
+
+Where the harness can refuse a tool call and the user keeps the guards, the bootstrap
+skill in this repository builds them and runs their self-test before it writes the rest
+of the agent's files. That is stricter than this list.
 
 ## What Any Engine Must Provide
 
@@ -405,7 +414,10 @@ vendor just to stop the pages.
 
 **A generated kit, not a maintained copy.** A second set of rule files and hook
 configuration would drift from the live one within a week. A generator that reads the
-live files and fails on anything it does not recognise cannot drift silently.
+live files picks up their changes each time it is run, and fails on a guard the port
+table does not know, as far as it can tell a guard from another hook. The source system's
+goes by the script's name, so read the report's list of hooks left out. A kit that nobody regenerates still goes stale, so rebuild it and
+compare on a schedule.
 
 **Fail closed, with the cost on the page.** A guard that cannot answer counts as a
 no. The cost is real (a session that cannot repair itself), so the recovery command

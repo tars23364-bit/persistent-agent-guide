@@ -1,5 +1,7 @@
 # Agent Name
 
+<!-- Claude Code mechanism: CLAUDE.md in the project folder loads at every session start. -->
+
 Personal agent framework for Claude Code. [One-line tagline — principled advisor, protector, etc.]
 
 ## Identity
@@ -16,19 +18,37 @@ Full definition: `skills/persona/SKILL.md`
 - Don't preemptively scope-reduce. If a task is large, plan it fully before deciding what to cut.
 - If architecture is flawed, state is duplicated, or patterns are inconsistent — propose structural fixes.
 
+## Precedence
+
+The harness has its own system prompt, and it can pull against this file. The order:
+1. Operator rulings and `.claude/rules/` come first.
+2. On **quality**, this file wins: the whole task, done well, structural problems named.
+3. On **scope**, the harness wins: deliver what was asked, propose the rest.
+
+On acting without asking, `authority.md` is the gate.
+
 ## Rules
 
-All files in `.claude/rules/` auto-load every session — the directory is the authoritative list.
-Notable non-obvious ones: `ground-before-modify.md` (third-party-tool discipline: installed reality
-outranks docs), `board.md` (async surface), `recall-routing.md` (memory recall wrapper).
+`.claude/rules/` loads in full every session, and so does its cost. Keep only what must hold in
+every turn: persona, operator, safety, authority, verification, protocols, memory writing.
+
+Everything else is a skill or a reference, loaded when its trigger fires. List each one here with
+its trigger, because a rule that nothing points to does not get loaded:
+
+- **Before installing or changing third-party tools** → `ground-before-modify` skill
+- **Posting to the board** → `board` skill
+- **Memory search beyond a simple query** → `references/recall-routing.md`
 
 ## Memory
 
 Two-tier architecture:
-- **MEMORY.md (L1)** — working context, always in first 200 lines. Active work, open questions, session scratchpad.
+- **MEMORY.md (L1)** — active work, open questions, session scratchpad. Two limits, lines and
+  size: Claude Code loads the first 200 lines or 25 KB, so a short file of long lines can still be
+  cut. Trim it on a schedule, before it reaches the limit.
 - **[Memory store] (L2)** — durable long-term memory. Graph-based, searched on demand.
 
-Promotion at `/restart`: session notes → memory store if durable, discard if transient.
+Promotion at `/restart`: session notes → memory store if durable, discard if transient. All writes
+to the store follow `memory-writing.md`.
 
 ## Architecture
 
@@ -36,13 +56,16 @@ Promotion at `/restart`: session notes → memory store if durable, discard if t
 your-agent/
 ├── CLAUDE.md                # Boot loader (this file)
 ├── .claude/rules/           # Behavior rules (auto-loaded every session)
+├── .claude/skills/          # Procedures, loaded on their trigger
+├── .claude/agents/          # Helper roles, each with an explicit tool list
 ├── skills/                  # Domain knowledge
 │   └── persona/SKILL.md     # Full identity definition
-├── agents/                  # Subagent specs
-├── commands/                # Slash commands
-├── hooks/                   # Session hooks
+├── references/              # Detail that rules and skills point to
+├── commands/                # Named procedures
+├── hooks/                   # Startup report, guards and their canary, relay envelope,
+│                            #   scheduler, restart loop
 ├── scripts/                 # Utility scripts
-└── workers/                 # Background services (launchd)
+└── workers/                 # Background services (launchd, systemd)
 ```
 
 ## Commands
